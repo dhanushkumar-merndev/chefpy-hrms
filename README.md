@@ -30,7 +30,9 @@ Each employee has their own weekly off day(s), set by HR or Admin in Team (Add e
 
 ## Payslips
 
-Payslips show a standard earnings breakup (Basic 50% of gross, HRA 40% of basic, Conveyance up to ₹1,600, Medical up to ₹1,250, Special allowance for the rest) plus sales incentive and any bonus. There are no automatic deductions: net pay = gross + incentive + bonus. Employees can download or print their payslip.
+Payslips show a standard earnings breakup (Basic 50% of gross, HRA 40% of basic, Conveyance up to ₹1,600, Medical up to ₹1,250, Special allowance for the rest) plus sales incentive and any bonus. There are no automatic deductions: net pay = gross + incentive + bonus. Employees can download or print their payslip for any month since they joined.
+
+Payroll and payslips can be opened for any month. Each employee has a date of joining (set by HR or Admin); the joining month is paid for the working days from that date, and months before it have no payslip. Payslips show the actual paid date once salary is paid, otherwise the scheduled pay date (Admin sets the day of the following month in Payroll).
 
 ## Razorpay
 

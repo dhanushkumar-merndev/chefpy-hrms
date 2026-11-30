@@ -32,6 +32,7 @@ create table if not exists public.hrms_employees (
 );
 alter table public.hrms_employees add column if not exists role_label text not null default '';
 alter table public.hrms_employees add column if not exists weekly_off smallint[] not null default '{0}';
+alter table public.hrms_settings add column if not exists pay_day smallint not null default 1 check (pay_day between 1 and 28);
 
 create table if not exists public.hrms_sessions (
   token uuid primary key default gen_random_uuid(),
@@ -245,7 +246,7 @@ begin
     'me', e.id,
     'today', td,
     'now', now(),
-    'settings', (select json_build_object('inc', inc, 'balance', rzp_balance, 'acct', rzp_acct, 'golive', golive, 'late', late_after) from hrms_settings where id = 1),
+    'settings', (select json_build_object('inc', inc, 'balance', rzp_balance, 'acct', rzp_acct, 'golive', golive, 'late', late_after, 'payday', pay_day) from hrms_settings where id = 1),
     'employees', (select coalesce(json_agg(json_build_object(
         'id', x.id, 'name', x.name, 'role', x.role, 'label', x.role_label, 'off', x.weekly_off, 'dept', x.dept, 'title', x.title, 'mgr', x.mgr, 'phone', x.phone, 'joined', x.joined,
         'salary', case when boss or x.id = e.id then x.salary end,
@@ -703,6 +704,49 @@ begin
   if p_emp <> e.id then perform hrms_note(p_emp, e.name || ' set your weekly off: ' || txt || '.', 'attendance'); end if;
 end $$;
 
+
+create or replace function public.hrms_set_payday(p_token uuid, p_day int) returns void
+language plpgsql security definer set search_path = public as $$
+declare e public.hrms_employees := hrms_admin(p_token);
+begin
+  if p_day is null or p_day < 1 or p_day > 28 then raise exception 'Pay day must be between 1 and 28'; end if;
+  update hrms_settings set pay_day = p_day, updated_at = now() where id = 1;
+end $$;
+
+create or replace function public.hrms_set_joined(p_token uuid, p_emp text, p_joined date) returns void
+language plpgsql security definer set search_path = public as $$
+declare e public.hrms_employees := hrms_me(p_token); old date;
+begin
+  if e.role not in ('admin','hr') then raise exception 'Only HR or Admin can set the date of joining'; end if;
+  if p_joined is null then raise exception 'Date of joining is required'; end if;
+  if p_joined > hrms_today() + 365 then raise exception 'Date of joining is too far ahead'; end if;
+  if p_joined < date '2000-01-01' then raise exception 'Check the date of joining'; end if;
+  select joined into old from hrms_employees where id = p_emp and active;
+  if not found then raise exception 'Employee not found'; end if;
+  if old = p_joined then return; end if;
+  update hrms_employees set joined = p_joined where id = p_emp;
+end $$;
+
+-- attendance and call totals for one older month (the main load covers this month and last)
+create or replace function public.hrms_month(p_token uuid, p_ym text) returns json
+language plpgsql stable security definer set search_path = public as $$
+declare e public.hrms_employees := hrms_me(p_token); a date; b date;
+begin
+  if p_ym !~ '^[0-9]{4}-[0-9]{2}$' then raise exception 'Unknown month'; end if;
+  a := (p_ym || '-01')::date; b := (a + interval '1 month')::date - 1;
+  if b >= hrms_today() then b := hrms_today() - 1; end if;
+  return json_build_object(
+    'past_days', (select coalesce(json_agg(json_build_object('emp', d.emp, 'day', d.day, 'in', d.in_at,
+        'out', coalesce(d.out_at, (select max(coalesce(s.end_at, d.last_seen)) from hrms_segments s where s.emp = d.emp and s.day = d.day), d.last_seen),
+        'work', (select coalesce(sum(extract(epoch from coalesce(s.end_at, d.last_seen) - s.start_at)), 0)/60 from hrms_segments s where s.emp = d.emp and s.day = d.day and s.kind = 'work'),
+        'brk',  (select coalesce(sum(extract(epoch from coalesce(s.end_at, d.last_seen) - s.start_at)), 0)/60 from hrms_segments s where s.emp = d.emp and s.day = d.day and s.kind = 'break'),
+        'idle', (select coalesce(sum(extract(epoch from coalesce(s.end_at, d.last_seen) - s.start_at)), 0)/60 from hrms_segments s where s.emp = d.emp and s.day = d.day and s.kind = 'idle'))), '[]')
+        from hrms_days d where d.day between a and b and d.emp in (select hrms_scope(e))),
+    'calls_daily', (select coalesce(json_agg(json_build_object('emp', emp, 'day', day, 'calls', n, 'talk', talk, 'conv', conv, 'rev', rev)), '[]') from (
+        select c.emp, c.day, count(*) n, sum(c.dur_sec)/60.0 talk, count(*) filter (where c.outcome = 'Converted') conv, sum(c.rev) rev
+          from hrms_calls c where c.day between a and b and c.emp in (select hrms_scope(e)) group by c.emp, c.day) q));
+end $$;
+
 -- ---------- permissions: only the public API functions are callable ----------
 do $$ declare f text; begin
   foreach f in array array[
@@ -720,7 +764,7 @@ do $$ declare f text; begin
     'hrms_add_employee(uuid,text,text,text,text,numeric,text,text,text,text,text)','hrms_remove_employee(uuid,text)',
     'hrms_update_employee(uuid,text,text,text,text,text,numeric,text,text,text,text,text)','hrms_update_leave(uuid,bigint,text,date,date,text,text)',
     'hrms_delete_leave(uuid,bigint)','hrms_calls_on(uuid,date)','hrms_update_call(uuid,bigint,text,text,text,int,numeric,text)','hrms_delete_call(uuid,bigint)',
-    'hrms_set_day(uuid,text,date,text,text,int,int)','hrms_set_weekly_off(uuid,text,int[])','hrms_delete_day(uuid,text,date)','hrms_delete_adj(uuid,bigint)','hrms_delete_payout(uuid,text)'] loop
+    'hrms_set_day(uuid,text,date,text,text,int,int)','hrms_set_weekly_off(uuid,text,int[])','hrms_set_payday(uuid,int)','hrms_set_joined(uuid,text,date)','hrms_month(uuid,text)','hrms_delete_day(uuid,text,date)','hrms_delete_adj(uuid,bigint)','hrms_delete_payout(uuid,text)'] loop
     execute format('revoke all on function public.%s from public', f);
     execute format('grant execute on function public.%s to anon, authenticated', f);
   end loop;
