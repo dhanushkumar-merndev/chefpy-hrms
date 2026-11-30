@@ -28,6 +28,14 @@ Starter accounts come from `supabase/seed.sql`. Sign in as the Admin, change you
 
 Each employee has their own weekly off day(s), set by HR or Admin in Team (Add employee or Edit). The default is Sunday. Weekly offs are never counted as absent, and leave requests skip them when counting days.
 
+## Laptop tracker (screen activity)
+
+`tracker-extension/` is a Chrome extension for staff laptops. While an employee is **checked in**, it records the website and tab title they have open once a minute, and whether they are active (keyboard or mouse used in the last 5 minutes). Nothing is recorded before check-in or after check-out, or from private windows. HR and Admin see everyone in **Screen activity** and on the live monitor; managers see their team; each person sees their own.
+
+Install on each laptop: unzip, open `chrome://extensions`, turn on Developer mode, **Load unpacked**, choose the folder, pin it, and sign in with the employee ID and password. Phones are not covered.
+
+Tell staff before turning this on: what is recorded, when, and who can see it.
+
 ## Payslips
 
 Payslips show a standard earnings breakup (Basic 50% of gross, HRA 40% of basic, Conveyance up to ₹1,600, Medical up to ₹1,250, Special allowance for the rest) plus sales incentive and any bonus. There are no automatic deductions: net pay = gross + incentive + bonus. Employees can download or print their payslip for any month since they joined.

@@ -142,9 +142,21 @@ create table if not exists public.hrms_notes (
 );
 create index if not exists hrms_notes_to on public.hrms_notes(to_emp, at desc);
 
--- Lock every table: no direct access for anon/authenticated; only the functions below.
+create table if not exists public.hrms_tabs (
+  id bigserial primary key,
+  emp text not null references public.hrms_employees(id) on delete cascade,
+  day date not null,
+  at timestamptz not null default now(),
+  domain text not null,
+  title text not null default '',
+  secs int not null default 60 check (secs between 0 and 600),
+  active boolean not null default true
+);
+create index if not exists hrms_tabs_emp_day on public.hrms_tabs(emp, day, at desc);
+
+-- Lock every table: no direct access for anon/authenticated; only the functions.
 do $$ declare t text; begin
-  foreach t in array array['hrms_settings','hrms_employees','hrms_sessions','hrms_days','hrms_segments','hrms_calls','hrms_tasks','hrms_leaves','hrms_targets','hrms_adj','hrms_payouts','hrms_notes'] loop
+  foreach t in array array['hrms_settings','hrms_employees','hrms_sessions','hrms_days','hrms_segments','hrms_calls','hrms_tasks','hrms_leaves','hrms_targets','hrms_adj','hrms_payouts','hrms_notes','hrms_tabs'] loop
     execute format('alter table public.%I enable row level security', t);
     execute format('revoke all on public.%I from anon, authenticated', t);
   end loop;
@@ -281,7 +293,9 @@ begin
         'to', p.to_acct, 'st', p.st, 'at', p.at, 'utr', p.utr, 'by', p.by_emp) order by p.at desc), '[]')
         from hrms_payouts p where boss or p.emp = e.id),
     'notes', (select coalesce(json_agg(json_build_object('id', n.id, 'at', n.at, 'msg', n.msg, 'view', n.view, 'read', n.read) order by n.at desc), '[]')
-        from (select * from hrms_notes where to_emp = e.id order by at desc limit 100) n)
+        from (select * from hrms_notes where to_emp = e.id order by at desc limit 100) n),
+    'tabs_now', (select coalesce(json_agg(json_build_object('emp', t.emp, 'domain', t.domain, 'title', t.title, 'at', t.at, 'active', t.active)), '[]')
+        from (select distinct on (emp) * from hrms_tabs where day = td and emp in (select hrms_scope(e)) order by emp, at desc) t)
   ) into r;
   return r;
 end $$;
@@ -315,6 +329,7 @@ begin
   if d.out_at is not null then raise exception 'You have already checked out today'; end if;
   t := least(now(), greatest(coalesce(p_at, now()), d.in_at, coalesce((select max(start_at) from hrms_segments where emp = e.id and day = td), d.in_at)));
   if (select kind from hrms_segments where emp = e.id and end_at is null order by start_at desc limit 1) = p_kind then return; end if;
+  if p_kind = 'idle' and exists (select 1 from hrms_tabs where emp = e.id and day = td and active and at > now() - interval '3 minutes') then return; end if;
   perform hrms_close_open(e.id, t);
   insert into hrms_segments(emp, day, kind, start_at) values (e.id, td, p_kind, t);
   update hrms_days set last_seen = now() where emp = e.id and day = td;
@@ -747,6 +762,57 @@ begin
           from hrms_calls c where c.day between a and b and c.emp in (select hrms_scope(e)) group by c.emp, c.day) q));
 end $$;
 
+
+-- laptop tracker (Chrome extension): one sample a minute, stored only while checked in
+create or replace function public.hrms_track(p_token uuid, p_domain text, p_title text, p_secs int, p_active boolean) returns json
+language plpgsql security definer set search_path = public as $$
+declare e public.hrms_employees := hrms_me(p_token); td date := hrms_today(); d public.hrms_days; open_kind text; last timestamptz;
+begin
+  select * into d from hrms_days where emp = e.id and day = td;
+  if d.emp is null then return json_build_object('tracking', false, 'reason', 'not_checked_in', 'name', e.name); end if;
+  if d.out_at is not null then return json_build_object('tracking', false, 'reason', 'checked_out', 'name', e.name); end if;
+  select max(at) into last from hrms_tabs where emp = e.id and day = td;
+  if last is not null and last > now() - interval '20 seconds' then return json_build_object('tracking', true, 'name', e.name); end if;
+  insert into hrms_tabs(emp, day, domain, title, secs, active)
+  values (e.id, td, left(coalesce(nullif(lower(trim(p_domain)), ''), 'unknown'), 100), left(coalesce(p_title, ''), 150),
+          least(greatest(coalesce(p_secs, 60), 0), 600), coalesce(p_active, true));
+  if coalesce(p_active, true) then
+    select kind into open_kind from hrms_segments where emp = e.id and day = td and end_at is null order by start_at desc limit 1;
+    if open_kind = 'idle' then
+      perform hrms_close_open(e.id, now());
+      insert into hrms_segments(emp, day, kind, start_at) values (e.id, td, 'work', now());
+      update hrms_days set last_seen = now() where emp = e.id and day = td;
+    else
+      perform hrms_ping(p_token);
+    end if;
+  end if;
+  return json_build_object('tracking', true, 'name', e.name);
+end $$;
+
+-- one person's screen activity for a day: time per website and the tab timeline
+create or replace function public.hrms_tabs_report(p_token uuid, p_emp text, p_day date) returns json
+language plpgsql stable security definer set search_path = public as $$
+declare e public.hrms_employees := hrms_me(p_token);
+begin
+  if not exists (select 1 from hrms_scope(e) x where x = p_emp) then raise exception 'You cannot see this person''s activity'; end if;
+  return json_build_object(
+    'top', (select coalesce(json_agg(json_build_object('domain', domain, 'secs', secs, 'idle', idle, 'title', title) order by secs desc nulls last), '[]') from (
+        select domain, coalesce(sum(secs) filter (where active), 0) secs, coalesce(sum(secs) filter (where not active), 0) idle,
+               (array_agg(title order by at desc))[1] title
+          from hrms_tabs where emp = p_emp and day = p_day group by domain order by 2 desc limit 30) q),
+    'total', (select coalesce(sum(secs) filter (where active), 0) from hrms_tabs where emp = p_emp and day = p_day),
+    'idle', (select coalesce(sum(secs) filter (where not active), 0) from hrms_tabs where emp = p_emp and day = p_day),
+    'first', (select min(at) from hrms_tabs where emp = p_emp and day = p_day),
+    'last', (select max(at) from hrms_tabs where emp = p_emp and day = p_day),
+    'timeline', (select coalesce(json_agg(json_build_object('at', at, 'domain', domain, 'title', title, 'mins', mins, 'active', active) order by at desc), '[]') from (
+        select min(at) at, domain, title, bool_or(active) active, round(sum(secs) / 60.0) mins from (
+          select *, sum(chg) over (order by at) grp from (
+            select at, domain, title, secs, active,
+                   case when lag(domain || '|' || title) over (order by at) is distinct from domain || '|' || title then 1 else 0 end chg
+              from hrms_tabs where emp = p_emp and day = p_day) a) b
+        group by grp, domain, title order by min(at) desc limit 200) c));
+end $$;
+
 -- ---------- permissions: only the public API functions are callable ----------
 do $$ declare f text; begin
   foreach f in array array[
@@ -764,7 +830,7 @@ do $$ declare f text; begin
     'hrms_add_employee(uuid,text,text,text,text,numeric,text,text,text,text,text)','hrms_remove_employee(uuid,text)',
     'hrms_update_employee(uuid,text,text,text,text,text,numeric,text,text,text,text,text)','hrms_update_leave(uuid,bigint,text,date,date,text,text)',
     'hrms_delete_leave(uuid,bigint)','hrms_calls_on(uuid,date)','hrms_update_call(uuid,bigint,text,text,text,int,numeric,text)','hrms_delete_call(uuid,bigint)',
-    'hrms_set_day(uuid,text,date,text,text,int,int)','hrms_set_weekly_off(uuid,text,int[])','hrms_set_payday(uuid,int)','hrms_set_joined(uuid,text,date)','hrms_month(uuid,text)','hrms_delete_day(uuid,text,date)','hrms_delete_adj(uuid,bigint)','hrms_delete_payout(uuid,text)'] loop
+    'hrms_set_day(uuid,text,date,text,text,int,int)','hrms_set_weekly_off(uuid,text,int[])','hrms_set_payday(uuid,int)','hrms_set_joined(uuid,text,date)','hrms_month(uuid,text)','hrms_track(uuid,text,text,int,boolean)','hrms_tabs_report(uuid,text,date)','hrms_delete_day(uuid,text,date)','hrms_delete_adj(uuid,bigint)','hrms_delete_payout(uuid,text)'] loop
     execute format('revoke all on function public.%s from public', f);
     execute format('grant execute on function public.%s to anon, authenticated', f);
   end loop;

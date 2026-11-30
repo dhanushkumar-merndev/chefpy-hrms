@@ -138,6 +138,9 @@ td .acts{flex-wrap:nowrap}
 .ps-head{display:flex;align-items:center;gap:12px;padding-bottom:12px;margin-bottom:12px;border-bottom:2px solid var(--chili)}.ps-head img{border-radius:10px;background:#fff}.ps-head small,.ps-tag small{display:block;color:var(--mute);font-size:12px}.ps-head b{font-family:Fredoka,Inter,sans-serif;font-size:20px}.ps-tag{margin-left:auto;text-align:right}.ps-tag b{font-size:16px}
 .ps-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(140px,1fr));gap:10px 16px;margin-bottom:14px}.ps-grid small{display:block;color:var(--mute);font-size:12px}.ps-grid b{font-weight:600;font-size:14px;word-break:break-word}
 .offpick{border:0;padding:0;margin:0;display:flex;flex-wrap:wrap;gap:6px}.offpick legend{font-size:13px;font-weight:600;margin-bottom:6px;padding:0}.offpick label{display:inline-flex}.offpick input{position:absolute;opacity:0;pointer-events:none}.offpick span{display:inline-block;min-width:46px;text-align:center;padding:8px 10px;border-radius:999px;border:1px solid var(--line);font-size:14px;cursor:pointer;user-select:none}.offpick input:checked+span{background:var(--chili);border-color:var(--chili);color:#fff;font-weight:600}.offpick input:focus-visible+span{outline:2px solid var(--chili);outline-offset:2px}.offpick small{flex-basis:100%;color:var(--mute);font-size:12px;margin-top:2px}
+.tabnow{display:grid;gap:1px;width:100%;margin-top:10px;padding:8px 10px;border-radius:10px;border:1px solid var(--line);background:transparent;color:inherit;text-align:left;font:inherit;cursor:pointer}.tabnow span{font-size:11px;text-transform:uppercase;letter-spacing:.04em;color:var(--mute)}.tabnow b{font-size:14px;word-break:break-all}.tabnow small{font-size:12px;color:var(--mute);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.tabnow.off small{white-space:normal}
+.sharebar{height:8px;border-radius:99px;background:var(--line);overflow:hidden;margin-bottom:2px}.sharebar i{display:block;height:100%;background:var(--chili);border-radius:99px}
+details.card summary{cursor:pointer}
 .ps-foot{font-size:11px;color:var(--mute);margin:12px 0 0}
 @media print{body *{visibility:hidden!important}.slipdoc,.slipdoc *{visibility:visible!important}.slipdoc{position:absolute;inset:0 auto auto 0;width:100%;padding:24px;color:#000;background:#fff}.noprint{display:none!important}.mask{background:none!important}}
 .slip tr.t td{font-weight:700;border-top:2px solid var(--ink)}
@@ -253,7 +256,7 @@ async function api(fn,args){let r;
   const txt=await r.text();let j=null;try{j=txt?JSON.parse(txt):null}catch(e){}
   if(!r.ok){let m=(j&&j.message)||('Server error '+r.status);if(j&&j.code==='PGRST202')m='The HRMS database is not set up yet. Run chefpy-hrms-setup.sql once in Supabase, SQL Editor.';else if(r.status>=500&&!(j&&j.message))m='The server is waking up. Try again in a minute.';if((j&&j.code==='28000')||/session has ended/i.test(m))signedOut(m);throw new Error(m)}
   return j}
-const blank=()=>({emps:[],tasks:[],leaves:[],targets:{},adj:{},paid:{},calls:[],payouts:[],notes:[],inc:1,rzp:{balance:0,acct:''},golive:'2000-01-01',gen:{att:{},today:{},absent:[],calls:[],daily:{}}});
+const blank=()=>({tabs:{},emps:[],tasks:[],leaves:[],targets:{},adj:{},paid:{},calls:[],payouts:[],notes:[],inc:1,rzp:{balance:0,acct:''},golive:'2000-01-01',gen:{att:{},today:{},absent:[],calls:[],daily:{}}});
 let S=blank();
 const ist=iso=>{if(!iso)return null;const t=Date.parse(iso)/60000+330;return ((t%1440)+1440)%1440};
 const N=v=>v==null?0:Number(v);
@@ -278,12 +281,12 @@ function apply(d){
   n.payouts=d.payouts.map(p=>({...p,amt:N(p.amt),at:Date.parse(p.at),utr:p.utr||''}));
   for(const p of n.payouts)n.paid[p.emp+'|'+p.ym]=p.id;
   n.notes=d.notes.map(x=>({...x,to:d.me,at:Date.parse(x.at)}));
-  n.payday=N(d.settings.payday)||1;for(const ym in UI.months){Object.assign(n.gen.att,UI.months[ym].att);Object.assign(n.gen.daily,UI.months[ym].daily)}
+  n.payday=N(d.settings.payday)||1;n.tabs={};for(const x of (d.tabs_now||[]))n.tabs[x.emp]={domain:x.domain,title:x.title||'',at:Date.parse(x.at),active:x.active};for(const ym in UI.months){Object.assign(n.gen.att,UI.months[ym].att);Object.assign(n.gen.daily,UI.months[ym].daily)}
   S=n}
 function onLeave(id,k){return S.leaves.some(l=>l.emp===id&&l.st==='approved'&&l.from<=k&&k<=l.to)}
 const save=()=>{};
 let ME=null;
-const UI={view:'dash',attDate:'',dept:'All',payOff:0,taskWho:'all',callWho:'all',acc:'E02',lmsg:'',callDate:'',dayCalls:{},months:{}};
+const UI={view:'dash',attDate:'',dept:'All',payOff:0,taskWho:'all',callWho:'all',acc:'E02',lmsg:'',callDate:'',dayCalls:{},months:{},act:{},actWho:'',actDay:''};
 const minDay=()=>{const d=new Date(TODAY.getFullYear(),TODAY.getMonth()-1,1);return dkey(d)};
 let fetching={};
 function fetchCalls(day){if(fetching[day])return;fetching[day]=1;api('hrms_calls_on',T({p_day:day})).then(r=>{UI.dayCalls[day]=r.map(c=>({id:c.id,emp:c.emp,date:day,t:ist(c.at),lead:c.lead,phone:c.phone,dur:N(c.dur),out:c.out,rev:N(c.rev),note:c.note||''}));delete fetching[day];if(ME&&!editing())render()}).catch(e=>{delete fetching[day];toast(e.message)})}
@@ -367,6 +370,10 @@ function pay(e,off){
   const po=S.payouts.find(x=>x.id===S.paid[e.id+'|'+ym]);
   return {ym,label:MON[m]+' '+y,wd,elapsed:el.length,p,late,half,ab,lv,lopDays,lateDays,per,gross:sal,lop,lateD,pf,pt,other,bonus,adj,inc,incBase,
     brk:breakup(sal),net:notJoined?0:Math.round(sal-other+bonus+inc),notJoined,paidDays,full,payDate:dkey(new Date(y,m+1,Math.min(S.payday||1,new Date(y,m+2,0).getDate()))),po,paid:!!(po&&po.st==='processed'),partial:off===0}}
+const tabNow=id=>{const t=S.tabs[id];return t&&Date.now()-t.at<3*60*1000?t:null};
+const secHm=x=>hm(Math.round((x||0)/60));
+function fetchAct(who,day){const key=who+'|'+day,c=UI.act[key];if(fetching['a'+key]||(c&&(day!==TK||Date.now()-c.t<60000)))return;fetching['a'+key]=1;
+  api('hrms_tabs_report',T({p_emp:who,p_day:day})).then(r=>{UI.act[key]={t:Date.now(),r};delete fetching['a'+key];if(ME&&UI.view==='activity'&&!editing())render()}).catch(e=>{delete fetching['a'+key];toast(e.message)})}
 const ago=t=>{const s=(Date.now()-t)/1000;if(s<60)return 'just now';if(s<3600)return Math.floor(s/60)+' min ago';if(s<86400)return Math.floor(s/3600)+' h ago';return Math.floor(s/86400)+' d ago'};
 /* ---------- small views ---------- */
 const W0=480,W1=1260;
@@ -381,7 +388,7 @@ const empOpts=(list,sel,all)=>(all?`<option value="all">Everyone</option>`:'')+l
 function liveTicket(e){const rec=S.gen.today[e.id],st=status(e.id),t=tsum(rec),cs=e.role==='sales'?callsOn(e.id,TK).length:null;
   return `<div class="ticket ${st.k}"><div style="display:flex;justify-content:space-between;gap:8px;align-items:start;flex-wrap:wrap"><button class="btn s" style="border:0;padding:0;background:none;text-align:left" data-a="emp" data-v="${e.id}">${person(e)}</button>${chip(st)}</div>
   <div>${tl(rec)}${ticks}</div>
-  <div class="mini"><div>In<b>${rec?tm(rec.in):'–'}</b></div><div>Active<b>${hm(t.work)}</b></div><div>Break<b>${hm(t.break)}</b></div><div>${cs==null?'Idle':'Calls'}<b>${cs==null?hm(t.idle):cs}</b></div></div></div>`}
+  <div class="mini"><div>In<b>${rec?tm(rec.in):'–'}</b></div><div>Active<b>${hm(t.work)}</b></div><div>Break<b>${hm(t.break)}</b></div><div>${cs==null?'Idle':'Calls'}<b>${cs==null?hm(t.idle):cs}</b></div></div>${(()=>{const tn=tabNow(e.id);if(tn)return `<button class="tabnow" data-a="actOpen" data-v="${e.id}"><span>On screen${tn.active?'':' · idle'}</span><b>${esc(tn.domain)}</b>${tn.title?`<small>${esc(tn.title)}</small>`:''}</button>`;return rec&&rec.out==null?`<button class="tabnow off" data-a="actOpen" data-v="${e.id}"><span>Laptop tracker</span><small>Not reporting. Phone, or extension not installed or signed in.</small></button>`:''})()}</div>`}
 
 /* ---------- views ---------- */
 const V={};
@@ -439,6 +446,19 @@ V.live=()=>{const list=scope(),depts=['All',...new Set(list.map(e=>e.dept))],sh=
   return `<div class="head"><div><h1>Live monitor</h1><p>${c.work} working · ${c.break} on break · ${c.idle} idle · updates every 30 seconds</p></div><div class="filters">${depts.map(d=>`<button class="pill${UI.dept===d?' on':''}" data-a="dept" data-v="${esc(d)}">${esc(d)}</button>`).join('')}</div></div>
   <div style="margin-bottom:14px">${legend}</div><div class="board">${sh.map(liveTicket).join('')}</div>`};
 
+V.activity=()=>{const list=scope(),boss=list.length>1;let who=UI.actWho&&list.some(e=>e.id===UI.actWho)?UI.actWho:(boss?((list.find(e=>tabNow(e.id))||list[0]||{}).id):ME);const day=UI.actDay&&UI.actDay<=TK?UI.actDay:TK;
+  fetchAct(who,day);const c=UI.act[who+'|'+day],r=c&&c.r,e=emp(who);
+  const filt=`<div class="filters">${boss?`<select data-c="actWho" aria-label="Employee" style="width:auto">${list.map(x=>`<option value="${x.id}"${x.id===who?' selected':''}>${esc(x.name)}${tabNow(x.id)?' ●':''}</option>`).join('')}</select>`:''}<input type="date" data-c="actDay" value="${day}" max="${TK}" min="${minDay()}" style="width:auto" aria-label="Day"></div>`;
+  const head=`<div class="head"><div><h1>Screen activity</h1><p>${boss?esc(e.name)+' · ':''}${fdate(day)} · websites and tabs from the Chefpy laptop tracker</p></div>${filt}</div>`;
+  const setup=['admin','hr'].includes(role())?`<details class="card" style="margin-top:16px"><summary><b>Set up the tracker on a laptop</b></summary><ol class="note" style="margin:10px 0 0;padding-left:18px;line-height:1.7"><li>Unzip <b>chefpy-hrms-tracker.zip</b> on the laptop and keep the folder (don't delete it).</li><li>In Chrome, open <b>chrome://extensions</b> and turn on <b>Developer mode</b> (top right).</li><li>Click <b>Load unpacked</b> and choose the unzipped folder.</li><li>Click the puzzle icon, pin <b>Chefpy HRMS Tracker</b>, open it and sign in with the employee's ID and password.</li><li>The badge shows <b>ON</b> while they're checked in, <b>OFF</b> otherwise.</li></ol><p class="note">Tell staff before you turn this on: it records the website and tab title each minute during work hours only, and they can see their own record here.</p></details>`:'';
+  if(!r)return head+`<div class="card"><div class="empty">Loading…</div></div>`+setup;
+  if(!r.top.length)return head+`<div class="card"><div class="empty">No laptop activity for ${who===ME?'you':esc(e.name)} on ${fdate(day)}.<br><small>The tracker records only while they're checked in on a laptop with the Chefpy extension signed in.</small></div></div>`+setup;
+  const mx=Math.max(1,...r.top.map(x=>N(x.secs))),tot=N(r.total);
+  return head+`<div class="kpis">${kpi('Active on laptop',secHm(r.total),'keyboard or mouse in use')}${kpi('Idle',secHm(r.idle),'no input for 5+ minutes')}${kpi('Websites',r.top.length,'different sites')}${kpi('First seen',r.first?new Date(r.first).toLocaleTimeString('en-IN',{hour:'numeric',minute:'2-digit'}):'–',r.last?'last seen '+new Date(r.last).toLocaleTimeString('en-IN',{hour:'numeric',minute:'2-digit'}):'')}</div>
+  <div class="grid2" style="display:grid;grid-template-columns:repeat(auto-fit,minmax(320px,1fr));gap:16px">
+  <div class="card"><h2>Time by website</h2><div class="scroll"><table class="stack"><thead><tr><th>Website</th><th class="n">Active</th><th style="width:34%">Share</th></tr></thead><tbody>${r.top.map(x=>`<tr><td><b>${esc(x.domain)}</b>${x.title?`<br><small style="color:var(--mute)">${esc(x.title)}</small>`:''}</td><td class="n">${secHm(x.secs)}${N(x.idle)?`<br><small style="color:var(--mute)">+${secHm(x.idle)} idle</small>`:''}</td><td><div class="sharebar"><i style="width:${Math.round(N(x.secs)/mx*100)}%"></i></div><small style="color:var(--mute)">${tot?Math.round(N(x.secs)/tot*100):0}%</small></td></tr>`).join('')}</tbody></table></div></div>
+  <div class="card"><h2>Tab timeline</h2><div class="scroll" style="max-height:560px;overflow:auto"><table class="stack"><thead><tr><th>Time</th><th>Website and tab</th><th class="n">Min</th></tr></thead><tbody>${r.timeline.map(x=>`<tr${x.active?'':' style="opacity:.6"'}><td class="n">${new Date(x.at).toLocaleTimeString('en-IN',{hour:'numeric',minute:'2-digit'})}</td><td><b>${esc(x.domain)}</b>${x.active?'':' <small>(idle)</small>'}${x.title?`<br><small style="color:var(--mute)">${esc(x.title)}</small>`:''}</td><td class="n">${Math.max(1,N(x.mins))}</td></tr>`).join('')}</tbody></table></div></div></div>
+  <p class="note">One sample a minute while checked in. “outside browser” = another app or the desktop; “screen locked” = the laptop was locked; private windows show no site name.</p>`+setup};
 V.attendance=()=>{const r=role(),list=scope(),k=UI.attDate;
   const rows=list.map(e=>{const a=attFor(e.id,k);const l={present:a.late?{k:'break',l:'Late'}:{k:'work',l:'Present'},absent:{k:'bad',l:'Absent'},leave:{k:'leave',l:'On leave'},none:{k:'none',l:k===TK?'Not checked in':'No record'},off:{k:'none',l:'Weekly off'},pre:{k:'none',l:'Before start'}}[a.st];if(a.half)l.l='Half day';
     return `<tr><td>${person(e,e.dept)}</td><td>${chip(l)}</td><td class="n">${tm(a.in)}</td><td class="n">${a.out!=null?tm(a.out):a.in!=null?'working':'–'}</td><td class="n">${a.act!=null?hm(a.act):'–'}</td><td class="n">${a.brk!=null?hm(a.brk):'–'}</td><td class="n">${a.idle!=null?hm(a.idle):'–'}</td>${isAdm()?`<td><div class="acts"><button class="btn s" data-a="dayEdit" data-v="${e.id}">${a.st==='present'?'Edit':'Add'}</button>${a.st==='present'?`<button class="btn s no" data-a="dayDel" data-v="${e.id}">Delete</button>`:''}</div></td>`:''}</tr>`}).join('');
@@ -524,11 +544,11 @@ V.team=()=>`<div class="head"><div><h1>Team</h1><p>${S.emps.length} people · lo
   <div class="card"><div class="scroll"><table class="stack"><thead><tr><th>Employee</th><th>Login</th><th>Reports to</th><th>Phone</th><th>Salary account</th><th class="n">Salary</th><th>Today</th>${isAdm()?'<th></th>':''}</tr></thead><tbody>${S.emps.map(e=>`<tr><td>${person(e)}</td><td>${esc(e.id)} · ${esc(roleName(e))}<br><small style="color:var(--mute)">Off: ${offText(e.id)}</small><br><small style="color:var(--mute)">${esc(e.dept)}</small></td><td>${e.mgr?esc(emp(e.mgr).name):'–'}</td><td>${esc(e.phone||'')}</td><td>${esc(e.bank||'–')}</td><td class="n">${rup(e.salary)}</td><td>${chip(status(e.id))}</td>${isAdm()?`<td><div class="acts"><button class="btn s" data-a="empEdit" data-v="${e.id}">Edit</button>${e.id!==ME?`<button class="btn s no" data-a="rm" data-v="${e.id}">Delete</button>`:''}</div></td>`:''}</tr>`).join('')}</tbody></table></div><p class="note">Salaries and salary accounts are visible only to HR and Admin. Each person sees their own.</p></div>`;
 
 /* ---------- nav + shell ---------- */
-const IC={dash:'M3 12l9-8 9 8M5 10v10h14V10',me:'M12 6v6l4 2M12 3a9 9 0 1 0 0 18 9 9 0 0 0 0-18',live:'M3 12h4l3-7 4 14 3-7h4',attendance:'M4 5h16v15H4zM4 9h16M8 3v4M16 3v4',tasks:'M9 6h11M9 12h11M9 18h11M4 6l1 1 2-2M4 12l1 1 2-2M4 18l1 1 2-2',leaves:'M5 21c6-1 12-6 14-16-9 1-14 7-14 16zM5 21l7-7',sales:'M4 20V10M10 20V4M16 20v-7M22 20H2',payroll:'M3 6h18v12H3zM3 10h18M7 15h4',payslip:'M6 3h12v18l-3-2-3 2-3-2-3 2zM9 8h6M9 12h6',notes:'M6 9a6 6 0 1 1 12 0c0 6 3 8 3 8H3s3-2 3-8M10 21h4',team:'M8 11a3 3 0 1 0 0-6 3 3 0 0 0 0 6M16 11a3 3 0 1 0 0-6M2 20c0-3 3-5 6-5s6 2 6 5M14 15c3 0 8 1 8 5'};
+const IC={activity:'M3 4h18v12H3zM8 20h8M12 16v4',dash:'M3 12l9-8 9 8M5 10v10h14V10',me:'M12 6v6l4 2M12 3a9 9 0 1 0 0 18 9 9 0 0 0 0-18',live:'M3 12h4l3-7 4 14 3-7h4',attendance:'M4 5h16v15H4zM4 9h16M8 3v4M16 3v4',tasks:'M9 6h11M9 12h11M9 18h11M4 6l1 1 2-2M4 12l1 1 2-2M4 18l1 1 2-2',leaves:'M5 21c6-1 12-6 14-16-9 1-14 7-14 16zM5 21l7-7',sales:'M4 20V10M10 20V4M16 20v-7M22 20H2',payroll:'M3 6h18v12H3zM3 10h18M7 15h4',payslip:'M6 3h12v18l-3-2-3 2-3-2-3 2zM9 8h6M9 12h6',notes:'M6 9a6 6 0 1 1 12 0c0 6 3 8 3 8H3s3-2 3-8M10 21h4',team:'M8 11a3 3 0 1 0 0-6 3 3 0 0 0 0 6M16 11a3 3 0 1 0 0-6M2 20c0-3 3-5 6-5s6 2 6 5M14 15c3 0 8 1 8 5'};
 const ALL=['admin','hr','manager','sales','ops'];
-const NAV=[['dash','Dashboard',ALL],['me','My day',ALL],['live','Live monitor',['admin','hr','manager']],['attendance','Attendance',ALL],['tasks','Tasks',ALL],['leaves','Leaves',ALL],['sales','Sales & calls',['admin','manager','sales']],['payroll','Payroll',['admin','hr']],['payslip','My payslip',['manager','sales','ops','hr']],['team','Team',['admin','hr']],['notes','Notifications',ALL]];
+const NAV=[['dash','Dashboard',ALL],['me','My day',ALL],['live','Live monitor',['admin','hr','manager']],['activity','Screen activity',ALL],['attendance','Attendance',ALL],['tasks','Tasks',ALL],['leaves','Leaves',ALL],['sales','Sales & calls',['admin','manager','sales']],['payroll','Payroll',['admin','hr']],['payslip','My payslip',['manager','sales','ops','hr']],['team','Team',['admin','hr']],['notes','Notifications',ALL]];
 const TABS={admin:['dash','live','payroll','team'],hr:['dash','live','attendance','payroll'],manager:['dash','live','sales','tasks'],sales:['dash','me','sales','tasks'],ops:['dash','me','tasks','leaves']};
-const SHORT={dash:'Home',me:'My day',live:'Live',attendance:'Attendance',tasks:'Tasks',leaves:'Leaves',sales:'Sales',payroll:'Payroll',payslip:'Payslip',team:'Team',notes:'Alerts'};
+const SHORT={activity:'Screens',dash:'Home',me:'My day',live:'Live',attendance:'Attendance',tasks:'Tasks',leaves:'Leaves',sales:'Sales',payroll:'Payroll',payslip:'Payslip',team:'Team',notes:'Alerts'};
 const isAdm=()=>role()==='admin';
 const RN={admin:'Admin',hr:'HR',manager:'Sales manager',sales:'Sales executive',ops:'Employee (operations)'};
 const roleName=e=>(e&&e.label)||RN[e&&e.role]||'';
@@ -659,6 +679,7 @@ const A={
  poDel:v=>{const p=S.payouts.find(x=>x.id===v);if(p)yes('Cancel this payout record?',`${esc(emp(p.emp).name)} · ${esc(p.label)} · ${rup(p.amt)}. Test mode: the amount goes back to the RazorpayX balance and the month shows as pending again.`,'poDelOk',v,'Cancel payout')},
  poDelOk:v=>run('hrms_delete_payout',T({p_id:v}),'Payout cancelled',close),
  printSlip:()=>window.print(),
+ actOpen:v=>{UI.actWho=v;UI.actDay=TK;A.go('activity')},
  payday:()=>open('Pay date',`<form id="fPayday" class="form"><label class="w">Salary is paid on this day of the following month<input type="number" name="day" min="1" max="28" required value="${S.payday||1}"></label><p class="note w" style="margin:0">Shown on payroll and on every payslip until the salary is paid. After payment, payslips show the actual paid date.</p><div class="w"><button class="btn p">Save</button></div></form>`),
  rm:v=>yes('Delete '+esc(emp(v).name)+'?','They can no longer sign in, and they leave the live monitor, payroll and team lists. Their past attendance, calls and payouts stay on record.','rmOk',v),
  rmOk:v=>run('hrms_remove_employee',T({p_emp:v}),'Deleted '+emp(v).name,close)
