@@ -1,4 +1,4 @@
-# Chefpy HRMS
+# FCS - SEVA (Chefpy HRMS)
 
 Work-from-home HR system for Chefpy: attendance with active / break / idle time, live monitor, tasks, leave approvals, sales calls and targets, payroll with Razorpay (test mode) and notifications. Separate logins for Admin, HR, Sales manager, Sales and Operations. Only Admin can edit or delete records.
 
@@ -45,3 +45,15 @@ Payroll and payslips can be opened for any month. Each employee has a date of jo
 ## Razorpay
 
 Payroll runs in **test mode**: payouts are recorded and marked processed, no money moves. Real payouts need RazorpayX keys on a server (for example a Supabase Edge Function), never in this page.
+
+## Employee records (Admin only)
+
+Menu → **Employee records**, or Team → **Records** on any row. Each person has personal details, current and permanent address, emergency contact, PAN, Aadhaar (only the last 4 digits are stored), UAN, bank details, and documents: Aadhaar (masked copy), PAN, resume, bank proof, photo, offer letter, certificates. Files can be PDF, JPG, PNG or Word, up to 3 MB each (phone photos are shrunk automatically). Only Admin can see this page, and every upload, view and delete is logged on the record.
+
+## Pending salaries and "Mark paid"
+
+Payroll → **Pending salaries · all months** lists every unpaid salary since the app went live, grouped by month, with overdue ones flagged. Use **Mark paid** (one person) or **Mark all paid** (a whole month) when salary was paid outside Razorpay, from the bank app, by cheque or in cash. Pick the paid date, the mode and an optional UTR or reference. The employee gets a notification and their payslip shows it as paid. Admin can cancel a wrong entry under Salary payments.
+
+## People who have not signed in
+
+Team shows each person's last sign-in, and a banner lists anyone who has never signed in. Their salary is not affected (attendance is not deducted from pay). Admin and HR can still add their attendance from Attendance, and pay them and print payslips from Payroll.

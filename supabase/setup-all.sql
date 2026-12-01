@@ -1,4 +1,3 @@
--- Chefpy HRMS: run in Supabase > SQL Editor. Creates/updates only hrms_* tables and functions. Safe to run again.
 -- Chefpy HRMS: tables (locked with RLS) + SECURITY DEFINER functions (the only way in).
 -- Everything is prefixed hrms_ so nothing else in the project is touched.
 
@@ -836,6 +835,257 @@ do $$ declare f text; begin
   end loop;
 end $$;
 
+-- ---------- employee records: personal details, ID proofs, bank, documents (Admin only) ----------
+create table if not exists public.hrms_profiles (
+  emp text primary key references public.hrms_employees(id) on delete cascade,
+  dob date,
+  gender text not null default '',
+  blood text not null default '',
+  email text not null default '',
+  addr_now text not null default '',
+  addr_perm text not null default '',
+  em_name text not null default '',
+  em_rel text not null default '',
+  em_phone text not null default '',
+  aadhaar4 text not null default '' check (aadhaar4 ~ '^([0-9]{4})?$'),
+  pan text not null default '' check (pan ~ '^([A-Z]{5}[0-9]{4}[A-Z])?$'),
+  uan text not null default '' check (uan ~ '^([0-9]{12})?$'),
+  acc_name text not null default '',
+  bank_name text not null default '',
+  acc_no text not null default '' check (acc_no ~ '^([0-9]{6,18})?$'),
+  ifsc text not null default '' check (ifsc ~ '^([A-Z]{4}0[A-Z0-9]{6})?$'),
+  upi text not null default '',
+  notes text not null default '',
+  updated_at timestamptz not null default now(),
+  updated_by text not null default ''
+);
+
+create table if not exists public.hrms_docs (
+  id bigserial primary key,
+  emp text not null references public.hrms_employees(id) on delete cascade,
+  kind text not null check (kind in ('aadhaar','pan','resume','bank','photo','offer','edu','other')),
+  name text not null,
+  mime text not null,
+  size int not null,
+  data bytea not null,
+  at timestamptz not null default now(),
+  by text not null
+);
+create index if not exists hrms_docs_emp on public.hrms_docs(emp);
+
+create table if not exists public.hrms_doc_log (
+  id bigserial primary key,
+  at timestamptz not null default now(),
+  by text not null,
+  emp text not null,
+  what text not null
+);
+create index if not exists hrms_doc_log_emp on public.hrms_doc_log(emp, at desc);
+
+do $$ declare t text; begin
+  foreach t in array array['hrms_profiles','hrms_docs','hrms_doc_log'] loop
+    execute format('alter table public.%I enable row level security', t);
+    execute format('revoke all on public.%I from anon, authenticated', t);
+  end loop;
+end $$;
+
+create or replace function public.hrms_rec_admin(p_token uuid) returns public.hrms_employees
+language plpgsql stable security definer set search_path = public as $$
+declare e public.hrms_employees := hrms_me(p_token);
+begin
+  if e.role <> 'admin' then raise exception 'Only Admin can open employee records'; end if;
+  return e;
+end $$;
+
+create or replace function public.hrms_doc_label(k text) returns text language sql immutable set search_path = public as $$
+  select case k when 'aadhaar' then 'Aadhaar card' when 'pan' then 'PAN card' when 'resume' then 'Resume'
+    when 'bank' then 'Bank proof' when 'photo' then 'Photo' when 'offer' then 'Offer / appointment letter'
+    when 'edu' then 'Education certificate' else 'Other document' end $$;
+
+-- overview: how complete each person's record is
+create or replace function public.hrms_records(p_token uuid) returns json
+language plpgsql stable security definer set search_path = public as $$
+declare a public.hrms_employees := hrms_rec_admin(p_token);
+begin
+  return coalesce((select json_agg(json_build_object(
+      'emp', e.id,
+      'personal', p.dob is not null and p.addr_now <> '',
+      'emergency', coalesce(p.em_name,'') <> '' and coalesce(p.em_phone,'') <> '',
+      'pan', coalesce(p.pan,'') <> '',
+      'aadhaar', coalesce(p.aadhaar4,'') <> '',
+      'bank', coalesce(p.acc_no,'') <> '' and coalesce(p.ifsc,'') <> '',
+      'docs', coalesce((select json_agg(distinct d.kind) from hrms_docs d where d.emp = e.id), '[]'::json),
+      'updated', p.updated_at) order by e.id)
+    from hrms_employees e left join hrms_profiles p on p.emp = e.id where e.active), '[]'::json);
+end $$;
+
+-- one person's full record (details + file list + who touched it)
+create or replace function public.hrms_profile(p_token uuid, p_emp text) returns json
+language plpgsql stable security definer set search_path = public as $$
+declare a public.hrms_employees := hrms_rec_admin(p_token); p public.hrms_profiles;
+begin
+  if not exists (select 1 from hrms_employees where id = p_emp) then raise exception 'Employee not found'; end if;
+  select * into p from hrms_profiles where emp = p_emp;
+  return json_build_object(
+    'p', case when p.emp is null then null else (to_jsonb(p) - 'emp') end,
+    'docs', coalesce((select json_agg(json_build_object('id', d.id, 'kind', d.kind, 'name', d.name, 'mime', d.mime,
+        'size', d.size, 'at', d.at, 'by', coalesce(b.name, d.by)) order by d.at desc)
+      from hrms_docs d left join hrms_employees b on b.id = d.by where d.emp = p_emp), '[]'::json),
+    'log', coalesce((select json_agg(x) from (select l.at, coalesce(b.name, l.by) as by, l.what
+      from hrms_doc_log l left join hrms_employees b on b.id = l.by where l.emp = p_emp order by l.at desc limit 25) x), '[]'::json));
+end $$;
+
+create or replace function public.hrms_save_profile(p_token uuid, p_emp text, p jsonb) returns void
+language plpgsql security definer set search_path = public as $$
+declare a public.hrms_employees := hrms_rec_admin(p_token);
+  v_aad text := regexp_replace(coalesce(p->>'aadhaar4',''), '\D', '', 'g');
+  v_pan text := upper(regexp_replace(coalesce(p->>'pan',''), '\s', '', 'g'));
+  v_ifsc text := upper(regexp_replace(coalesce(p->>'ifsc',''), '\s', '', 'g'));
+  v_acc text := regexp_replace(coalesce(p->>'acc_no',''), '[\s-]', '', 'g');
+  v_uan text := regexp_replace(coalesce(p->>'uan',''), '\s', '', 'g');
+  v_dob date;
+  t text := '';
+begin
+  if not exists (select 1 from hrms_employees where id = p_emp and active) then raise exception 'Employee not found'; end if;
+  -- never keep a full Aadhaar number: only the last 4 digits
+  if length(v_aad) = 12 then v_aad := right(v_aad, 4); end if;
+  if v_aad <> '' and length(v_aad) <> 4 then raise exception 'Aadhaar: enter only the last 4 digits'; end if;
+  if v_pan <> '' and v_pan !~ '^[A-Z]{5}[0-9]{4}[A-Z]$' then raise exception 'PAN should look like ABCDE1234F'; end if;
+  if v_ifsc <> '' and v_ifsc !~ '^[A-Z]{4}0[A-Z0-9]{6}$' then raise exception 'IFSC should look like HDFC0001234 (11 characters)'; end if;
+  if v_acc <> '' and v_acc !~ '^[0-9]{6,18}$' then raise exception 'Bank account number should be 6 to 18 digits'; end if;
+  if v_uan <> '' and v_uan !~ '^[0-9]{12}$' then raise exception 'UAN should be 12 digits'; end if;
+  if coalesce(p->>'dob','') <> '' then
+    v_dob := (p->>'dob')::date;
+    if v_dob > hrms_today() - 365 * 14 or v_dob < date '1940-01-01' then raise exception 'Check the date of birth'; end if;
+  end if;
+  insert into hrms_profiles as x (emp, dob, gender, blood, email, addr_now, addr_perm, em_name, em_rel, em_phone,
+      aadhaar4, pan, uan, acc_name, bank_name, acc_no, ifsc, upi, notes, updated_at, updated_by)
+    values (p_emp, v_dob, left(coalesce(p->>'gender',''),20), left(coalesce(p->>'blood',''),5), left(trim(coalesce(p->>'email','')),80),
+      left(trim(coalesce(p->>'addr_now','')),300), left(trim(coalesce(p->>'addr_perm','')),300),
+      left(trim(coalesce(p->>'em_name','')),60), left(trim(coalesce(p->>'em_rel','')),30), left(trim(coalesce(p->>'em_phone','')),15),
+      v_aad, v_pan, v_uan, left(trim(coalesce(p->>'acc_name','')),60), left(trim(coalesce(p->>'bank_name','')),60), v_acc, v_ifsc,
+      left(trim(coalesce(p->>'upi','')),60), left(trim(coalesce(p->>'notes','')),500), now(), a.id)
+  on conflict (emp) do update set dob = excluded.dob, gender = excluded.gender, blood = excluded.blood, email = excluded.email,
+      addr_now = excluded.addr_now, addr_perm = excluded.addr_perm, em_name = excluded.em_name, em_rel = excluded.em_rel,
+      em_phone = excluded.em_phone, aadhaar4 = excluded.aadhaar4, pan = excluded.pan, uan = excluded.uan,
+      acc_name = excluded.acc_name, bank_name = excluded.bank_name, acc_no = excluded.acc_no, ifsc = excluded.ifsc,
+      upi = excluded.upi, notes = excluded.notes, updated_at = now(), updated_by = a.id;
+  insert into hrms_doc_log (by, emp, what) values (a.id, p_emp, 'Updated personal and bank details');
+end $$;
+
+create or replace function public.hrms_doc_add(p_token uuid, p_emp text, p_kind text, p_name text, p_mime text, p_b64 text) returns bigint
+language plpgsql security definer set search_path = public as $$
+declare a public.hrms_employees := hrms_rec_admin(p_token); b bytea; nid bigint;
+begin
+  if not exists (select 1 from hrms_employees where id = p_emp and active) then raise exception 'Employee not found'; end if;
+  if p_kind not in ('aadhaar','pan','resume','bank','photo','offer','edu','other') then raise exception 'Unknown document type'; end if;
+  if p_mime not in ('application/pdf','image/jpeg','image/png','image/webp','application/msword',
+      'application/vnd.openxmlformats-officedocument.wordprocessingml.document') then
+    raise exception 'Upload a PDF, JPG, PNG or Word file'; end if;
+  if length(coalesce(p_b64,'')) > 4300000 then raise exception 'File is too big. Keep it under 3 MB'; end if;
+  b := decode(p_b64, 'base64');
+  if length(b) = 0 then raise exception 'The file is empty'; end if;
+  if length(b) > 3 * 1024 * 1024 then raise exception 'File is too big. Keep it under 3 MB'; end if;
+  if (select count(*) from hrms_docs where emp = p_emp) >= 30 then raise exception 'This person already has 30 files. Delete old ones first'; end if;
+  insert into hrms_docs (emp, kind, name, mime, size, data, by)
+    values (p_emp, p_kind, left(coalesce(nullif(trim(p_name),''),'document'),120), p_mime, length(b), b, a.id) returning id into nid;
+  insert into hrms_doc_log (by, emp, what) values (a.id, p_emp, 'Uploaded ' || hrms_doc_label(p_kind) || ' (' || left(p_name,60) || ')');
+  return nid;
+end $$;
+
+create or replace function public.hrms_doc_get(p_token uuid, p_id bigint) returns json
+language plpgsql security definer set search_path = public as $$
+declare a public.hrms_employees := hrms_rec_admin(p_token); d public.hrms_docs;
+begin
+  select * into d from hrms_docs where id = p_id;
+  if not found then raise exception 'File not found'; end if;
+  insert into hrms_doc_log (by, emp, what) values (a.id, d.emp, 'Opened ' || hrms_doc_label(d.kind) || ' (' || left(d.name,60) || ')');
+  return json_build_object('name', d.name, 'mime', d.mime, 'b64', encode(d.data, 'base64'));
+end $$;
+
+create or replace function public.hrms_doc_del(p_token uuid, p_id bigint) returns void
+language plpgsql security definer set search_path = public as $$
+declare a public.hrms_employees := hrms_rec_admin(p_token); d public.hrms_docs;
+begin
+  select * into d from hrms_docs where id = p_id;
+  if not found then raise exception 'File not found'; end if;
+  delete from hrms_docs where id = p_id;
+  insert into hrms_doc_log (by, emp, what) values (a.id, d.emp, 'Deleted ' || hrms_doc_label(d.kind) || ' (' || left(d.name,60) || ')');
+end $$;
+
+do $$ declare f text; begin
+  foreach f in array array['hrms_rec_admin(uuid)','hrms_doc_label(text)'] loop
+    execute format('revoke all on function public.%s from public, anon, authenticated', f);
+  end loop;
+  foreach f in array array['hrms_records(uuid)','hrms_profile(uuid,text)','hrms_save_profile(uuid,text,jsonb)',
+      'hrms_doc_add(uuid,text,text,text,text,text)','hrms_doc_get(uuid,bigint)','hrms_doc_del(uuid,bigint)'] loop
+    execute format('revoke all on function public.%s from public', f);
+    execute format('grant execute on function public.%s to anon, authenticated', f);
+  end loop;
+end $$;
+
+-- ---------- payroll: mark salaries paid outside Razorpay; who has not started using the app ----------
+-- p_items: [{emp, ym, label, amt}]; p_mode: Bank transfer / UPI / Cash / Cheque
+create or replace function public.hrms_mark_paid(p_token uuid, p_items json, p_mode text, p_ref text, p_date date) returns int
+language plpgsql security definer set search_path = public as $$
+declare e public.hrms_employees := hrms_me(p_token); it json; n int := 0; x public.hrms_employees; v_at timestamptz;
+begin
+  if e.role not in ('admin','hr') then raise exception 'Only HR or Admin can mark salaries as paid'; end if;
+  if p_mode not in ('Bank transfer','UPI','Cash','Cheque') then raise exception 'Choose how it was paid'; end if;
+  if p_date is null or p_date > hrms_today() then raise exception 'Paid date cannot be in the future'; end if;
+  v_at := (p_date + time '12:00') at time zone 'Asia/Kolkata';
+  for it in select * from json_array_elements(p_items) loop
+    select * into x from hrms_employees where id = it->>'emp' and active;
+    continue when x.id is null or coalesce((it->>'amt')::numeric, 0) <= 0 or coalesce(it->>'ym','') !~ '^[0-9]{4}-[0-9]{2}$';
+    continue when exists (select 1 from hrms_payouts where emp = x.id and ym = it->>'ym');
+    insert into hrms_payouts(id, emp, ym, label, amt, mode, to_acct, st, at, done_at, by_emp, utr)
+    values ('paid_' || substr(md5(random()::text || clock_timestamp()::text), 1, 14), x.id, it->>'ym', left(it->>'label', 30),
+            round((it->>'amt')::numeric), p_mode, case when p_mode = 'Cash' then 'Cash' else coalesce(nullif(x.bank, ''), 'Bank account') end,
+            'processed', v_at, v_at, e.id, nullif(left(trim(coalesce(p_ref, '')), 40), ''));
+    perform hrms_note(x.id, 'Your ' || (it->>'label') || ' salary of ' || hrms_fmt_inr(round((it->>'amt')::numeric)) || ' was paid on ' ||
+      to_char(p_date, 'FMDD Mon YYYY') || ' (' || p_mode || coalesce(', ref ' || nullif(trim(coalesce(p_ref, '')), ''), '') || ').', 'payslip');
+    n := n + 1;
+  end loop;
+  if n = 0 then raise exception 'Nothing to mark: already paid or nothing due'; end if;
+  return n;
+end $$;
+
+-- cancelling a payout: only Razorpay payouts go back to the RazorpayX balance
+create or replace function public.hrms_delete_payout(p_token uuid, p_id text) returns void
+language plpgsql security definer set search_path = public as $$
+declare e public.hrms_employees := hrms_admin(p_token); p public.hrms_payouts;
+begin
+  delete from hrms_payouts where id = p_id returning * into p;
+  if p.id is null then raise exception 'Payout not found'; end if;
+  if p.id like 'pout_%' then update hrms_settings set rzp_balance = rzp_balance + p.amt where id = 1; end if;
+  if p.emp <> e.id then perform hrms_note(p.emp, e.name || ' cancelled the ' || p.label || ' salary payment record of ' || hrms_fmt_inr(p.amt) || '.', 'payslip'); end if;
+end $$;
+
+alter table public.hrms_employees add column if not exists last_login timestamptz;
+create or replace function public.hrms_seen_login() returns trigger
+language plpgsql security definer set search_path = public as $$
+begin update hrms_employees set last_login = new.created_at where id = new.emp; return new; end $$;
+drop trigger if exists hrms_sessions_seen on public.hrms_sessions;
+create trigger hrms_sessions_seen after insert on public.hrms_sessions for each row execute function public.hrms_seen_login();
+update public.hrms_employees e set last_login = s.m from (select emp, max(created_at) m from public.hrms_sessions group by emp) s
+  where s.emp = e.id and (e.last_login is null or e.last_login < s.m);
+
+create or replace function public.hrms_usage(p_token uuid) returns json
+language plpgsql stable security definer set search_path = public as $$
+declare e public.hrms_employees := hrms_me(p_token);
+begin
+  if e.role not in ('admin','hr') then raise exception 'Only HR or Admin can see this'; end if;
+  return coalesce((select json_agg(json_build_object('emp', x.id, 'login', x.last_login,
+      'day', (select max(d.day) from hrms_days d where d.emp = x.id))) from hrms_employees x where x.active), '[]'::json);
+end $$;
+
+do $$ declare f text; begin
+  revoke all on function public.hrms_seen_login() from public, anon, authenticated;
+  foreach f in array array['hrms_mark_paid(uuid,json,text,text,date)','hrms_delete_payout(uuid,text)','hrms_usage(uuid)'] loop
+    execute format('revoke all on function public.%s from public', f);
+    execute format('grant execute on function public.%s to anon, authenticated', f);
+  end loop;
+end $$;
 -- Starting data: settings + the Chefpy team (sample people; replace with real staff in the Team screen)
 insert into public.hrms_settings(id) values (1) on conflict (id) do nothing;
 insert into public.hrms_employees(id,name,role,dept,title,salary,mgr,phone,bank,pw_hash) values
