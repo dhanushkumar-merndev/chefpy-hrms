@@ -8,8 +8,8 @@ async function show() {
   const s = state || {};
   $('#who').textContent = s.name ? `Signed in as ${s.name}` : 'Signed in';
   const box = $('#status');
-  const txt = { tracking: ['Tracking: you are checked in', 'ok'], not_checked_in: ['Not tracking: check in on Chefpy HRMS to start', 'off'],
-    checked_out: ['Not tracking: you have checked out for today', 'off'], error: ['Could not reach Chefpy HRMS. Retrying every minute.', 'bad'] }[s.status] || ['Starting…', 'off'];
+  const txt = { tracking: ['Tracking: you are checked in', 'ok'], not_checked_in: ['Not tracking: check in on FCS - SEVA to start', 'off'],
+    checked_out: ['Not tracking: you have checked out for today', 'off'], error: ['Could not reach FCS - SEVA. Retrying every minute.', 'bad'] }[s.status] || ['Starting…', 'off'];
   box.textContent = txt[0]; box.className = 'status ' + txt[1];
   const l = s.last;
   $('#now').innerHTML = s.status === 'tracking' && l ? `Last recorded: <b>${esc(l.domain)}</b>${l.title ? ' · ' + esc(l.title) : ''}${l.active ? '' : ' (idle)'}` : '';

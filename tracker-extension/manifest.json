@@ -1,9 +1,9 @@
 {
   "manifest_version": 3,
-  "name": "Chefpy HRMS Tracker",
-  "short_name": "Chefpy Tracker",
-  "version": "1.0.0",
-  "description": "Work-hours tracker for Chefpy HRMS. While you are checked in, it records the website and tab title you have open each minute.",
+  "name": "FCS - SEVA Tracker",
+  "short_name": "FCS SEVA Tracker",
+  "version": "1.1.0",
+  "description": "Work-hours tracker for FCS - SEVA. While you are checked in, it records the website and tab title you have open each minute.",
   "permissions": [
     "tabs",
     "idle",
@@ -19,7 +19,7 @@
   },
   "action": {
     "default_popup": "popup.html",
-    "default_title": "Chefpy HRMS Tracker",
+    "default_title": "FCS - SEVA Tracker",
     "default_icon": {
       "16": "icons/16.png",
       "32": "icons/32.png",
