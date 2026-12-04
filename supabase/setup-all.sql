@@ -1288,6 +1288,40 @@ do $$ declare f text; begin
     execute format('grant execute on function public.%s to anon, authenticated', f);
   end loop;
 end $$;
+
+-- trackers (laptop extension, phone app): one sample a minute while checked in.
+-- Active samples keep the person working; when every device has been inactive for 5 minutes, time becomes idle.
+create or replace function public.hrms_track(p_token uuid, p_domain text, p_title text, p_secs int, p_active boolean) returns json
+language plpgsql security definer set search_path = public as $$
+declare e public.hrms_employees := hrms_me(p_token); td date := hrms_today(); d public.hrms_days; open_kind text; last timestamptz; idle_from timestamptz;
+begin
+  perform hrms_lock(e.id);
+  select * into d from hrms_days where emp = e.id and day = td;
+  if d.emp is null then return json_build_object('tracking', false, 'reason', 'not_checked_in', 'name', e.name); end if;
+  if d.out_at is not null then return json_build_object('tracking', false, 'reason', 'checked_out', 'name', e.name); end if;
+  -- one sample per device per ~minute: the phone app marks its samples with a 'Phone: ' title
+  select max(at) into last from hrms_tabs where emp = e.id and day = td and (title like 'Phone: %') = (coalesce(p_title, '') like 'Phone: %');
+  if last is not null and last > now() - interval '20 seconds' then return json_build_object('tracking', true, 'name', e.name); end if;
+  insert into hrms_tabs(emp, day, domain, title, secs, active)
+  values (e.id, td, left(coalesce(nullif(lower(trim(p_domain)), ''), 'unknown'), 100), left(coalesce(p_title, ''), 150),
+          least(greatest(coalesce(p_secs, 60), 0), 600), coalesce(p_active, true));
+  perform hrms_ping(p_token);
+  select * into d from hrms_days where emp = e.id and day = td;
+  select kind into open_kind from hrms_segments where emp = e.id and day = td and end_at is null order by start_at desc limit 1;
+  if coalesce(p_active, true) then
+    update hrms_days set last_active = now() where emp = e.id and day = td;
+    if open_kind = 'idle' then
+      perform hrms_close_open(e.id, now());
+      insert into hrms_segments(emp, day, kind, start_at) values (e.id, td, 'work', now());
+    end if;
+  elsif open_kind = 'work' and coalesce(d.last_active, d.in_at) < now() - interval '5 minutes'
+        and not exists (select 1 from hrms_tabs where emp = e.id and day = td and active and at > now() - interval '5 minutes') then
+    idle_from := greatest(coalesce(d.last_active, d.in_at), (select max(start_at) from hrms_segments where emp = e.id and day = td));
+    perform hrms_close_open(e.id, idle_from);
+    insert into hrms_segments(emp, day, kind, start_at) values (e.id, td, 'idle', idle_from);
+  end if;
+  return json_build_object('tracking', true, 'name', e.name);
+end $$;
 -- Starting data: settings + the Chefpy team (sample people; replace with real staff in the Team screen)
 insert into public.hrms_settings(id) values (1) on conflict (id) do nothing;
 insert into public.hrms_employees(id,name,role,dept,title,salary,mgr,phone,bank,pw_hash) values
