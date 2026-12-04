@@ -1086,3 +1086,205 @@ do $$ declare f text; begin
     execute format('grant execute on function public.%s to anon, authenticated', f);
   end loop;
 end $$;
+
+-- ---------- accurate time tracking: no double counting, several devices, forgotten check-outs ----------
+alter table public.hrms_days add column if not exists last_active timestamptz;
+alter table public.hrms_days add column if not exists auto_out boolean not null default false;
+
+-- one change at a time per person (two phones/tabs sending at once used to create overlapping time)
+create or replace function public.hrms_lock(p_emp text) returns void
+language sql security definer set search_path = public as $$ select pg_advisory_xact_lock(hashtext('hrms:' || p_emp)) $$;
+
+-- rebuild one day as a clean timeline: no overlaps, inside check-in..check-out; where devices disagree, work wins over break over idle
+create or replace function public.hrms_normalize_day(p_emp text, p_day date) returns void
+language plpgsql security definer set search_path = public as $$
+declare d public.hrms_days; far timestamptz := 'infinity'; r record; cur_kind text; cur_s timestamptz; cur_e timestamptz;
+  hi timestamptz; open_tail boolean;
+begin
+  select * into d from hrms_days where emp = p_emp and day = p_day;
+  if d.emp is null then return; end if;
+  hi := coalesce(d.out_at, far);
+  open_tail := d.out_at is null and exists (select 1 from hrms_segments where emp = p_emp and day = p_day and end_at is null);
+  create temp table if not exists _hrms_new(kind text, s timestamptz, e timestamptz) on commit drop;
+  delete from _hrms_new;
+  for r in
+    with seg as (
+      select kind, greatest(start_at, d.in_at) s, least(coalesce(end_at, far), hi) e
+      from hrms_segments where emp = p_emp and day = p_day),
+    pts as (select s p from seg union select e from seg),
+    iv as (select p a, lead(p) over (order by p) b from pts)
+    select iv.a, iv.b,
+      (select x.kind from seg x where x.s <= iv.a and x.e >= iv.b and x.e > x.s
+        order by case x.kind when 'work' then 1 when 'break' then 2 else 3 end limit 1) kind
+    from iv where iv.b is not null and iv.b > iv.a order by iv.a
+  loop
+    if r.kind is null then continue; end if;
+    if cur_kind = r.kind and cur_e = r.a then cur_e := r.b;
+    else
+      if cur_kind is not null then insert into _hrms_new values (cur_kind, cur_s, cur_e); end if;
+      cur_kind := r.kind; cur_s := r.a; cur_e := r.b;
+    end if;
+  end loop;
+  if cur_kind is not null then insert into _hrms_new values (cur_kind, cur_s, cur_e); end if;
+  delete from hrms_segments where emp = p_emp and day = p_day;
+  insert into hrms_segments(emp, day, kind, start_at, end_at)
+    select p_emp, p_day, kind, s, case when e = far then null else e end from _hrms_new order by s;
+  -- an open day keeps exactly one open segment at the end
+  if open_tail and not exists (select 1 from hrms_segments where emp = p_emp and day = p_day and end_at is null) then
+    insert into hrms_segments(emp, day, kind, start_at)
+    select p_emp, p_day, coalesce((select kind from _hrms_new order by s desc limit 1), 'work'),
+           coalesce((select max(end_at) from hrms_segments where emp = p_emp and day = p_day), d.in_at);
+  end if;
+end $$;
+
+-- forgot to check out: close every earlier day at the last moment the app saw them (not at the next morning)
+create or replace function public.hrms_autoclose(p_emp text default null) returns void
+language plpgsql security definer set search_path = public as $$
+declare d record;
+begin
+  for d in select * from hrms_days where out_at is null and day < hrms_today() and (p_emp is null or emp = p_emp) loop
+    perform hrms_lock(d.emp);
+    update hrms_segments set end_at = greatest(start_at, d.last_seen) where emp = d.emp and day = d.day and (end_at is null or end_at > d.last_seen);
+    delete from hrms_segments where emp = d.emp and day = d.day and start_at >= d.last_seen and end_at <= start_at;
+    update hrms_days set out_at = greatest(in_at, last_seen), auto_out = true where emp = d.emp and day = d.day;
+    perform hrms_normalize_day(d.emp, d.day);
+    perform hrms_note(d.emp, 'You did not check out on ' || to_char(d.day, 'Dy DD Mon') || '. The day was closed at ' ||
+      to_char(greatest(d.in_at, d.last_seen) at time zone 'Asia/Kolkata', 'FMHH12:MI am') || ', the last time the app was open. Ask HR to correct it if you worked later.', 'attendance');
+    perform hrms_note(x.id, (select name from hrms_employees where id = d.emp) || ' did not check out on ' || to_char(d.day, 'Dy DD Mon') ||
+      '. The day was closed at ' || to_char(greatest(d.in_at, d.last_seen) at time zone 'Asia/Kolkata', 'FMHH12:MI am') ||
+      ', the last time the app was open. Correct it in Attendance if needed.', 'attendance')
+      from hrms_employees x where x.active and x.role in ('admin','hr') and x.id <> d.emp;
+  end loop;
+end $$;
+
+create or replace function public.hrms_checkin(p_token uuid) returns void
+language plpgsql security definer set search_path = public as $$
+declare e public.hrms_employees := hrms_me(p_token); td date := hrms_today(); late int; mins int; h text;
+begin
+  perform hrms_lock(e.id);
+  if exists (select 1 from hrms_days where emp = e.id and day = td) then raise exception 'You have already checked in today'; end if;
+  perform hrms_autoclose();
+  perform hrms_close_open(e.id, now());
+  insert into hrms_days(emp, day, in_at, last_seen, last_active) values (e.id, td, now(), now(), now());
+  insert into hrms_segments(emp, day, kind, start_at) values (e.id, td, 'work', now());
+  select late_after into late from hrms_settings where id = 1;
+  mins := extract(hour from now() at time zone 'Asia/Kolkata') * 60 + extract(minute from now() at time zone 'Asia/Kolkata');
+  if mins > late then
+    h := to_char(now() at time zone 'Asia/Kolkata', 'FMHH12:MI am');
+    perform hrms_note(x.id, e.name || ' checked in late at ' || h || '.', 'attendance')
+       from hrms_employees x where x.active and x.id <> e.id and (x.role = 'hr' or (x.id = e.mgr and x.role = 'manager'));
+  end if;
+end $$;
+
+-- p_kind: work | break | idle ; p_at lets the app back-date idle to the last activity on that device
+create or replace function public.hrms_state(p_token uuid, p_kind text, p_at timestamptz default null) returns void
+language plpgsql security definer set search_path = public as $$
+declare e public.hrms_employees := hrms_me(p_token); td date := hrms_today(); d public.hrms_days; t timestamptz; open_kind text;
+begin
+  if p_kind not in ('work','break','idle') then raise exception 'Unknown state'; end if;
+  perform hrms_lock(e.id);
+  select * into d from hrms_days where emp = e.id and day = td;
+  if d.emp is null then raise exception 'Check in first'; end if;
+  if d.out_at is not null then raise exception 'You have already checked out today'; end if;
+  select kind into open_kind from hrms_segments where emp = e.id and day = td and end_at is null order by start_at desc limit 1;
+  if open_kind = p_kind then
+    if p_kind = 'work' then update hrms_days set last_active = now(), last_seen = now() where emp = e.id and day = td; end if;
+    return;
+  end if;
+  if p_kind = 'idle' then
+    -- another device or the laptop tracker saw activity in the last few minutes: the person is not idle
+    if d.last_active > now() - interval '4 minutes' then return; end if;
+    if exists (select 1 from hrms_tabs where emp = e.id and day = td and active and at > now() - interval '3 minutes') then return; end if;
+    -- an automatic idle never replaces a break the person started
+    if open_kind = 'break' then return; end if;
+  end if;
+  t := least(now(), greatest(coalesce(p_at, now()), d.in_at, coalesce(d.last_active, d.in_at),
+       coalesce((select max(start_at) from hrms_segments where emp = e.id and day = td), d.in_at)));
+  if p_kind <> 'idle' then t := now(); end if;
+  perform hrms_close_open(e.id, t);
+  insert into hrms_segments(emp, day, kind, start_at) values (e.id, td, p_kind, t);
+  update hrms_days set last_seen = now(), last_active = case when p_kind = 'work' then now() else last_active end where emp = e.id and day = td;
+end $$;
+
+-- heartbeat while the app is open; a gap over 5 minutes (app closed) becomes idle time
+create or replace function public.hrms_ping(p_token uuid) returns void
+language plpgsql security definer set search_path = public as $$
+declare e public.hrms_employees := hrms_me(p_token); td date := hrms_today(); d public.hrms_days; open_kind text;
+begin
+  perform hrms_lock(e.id);
+  select * into d from hrms_days where emp = e.id and day = td;
+  if d.emp is null or d.out_at is not null then return; end if;
+  select kind into open_kind from hrms_segments where emp = e.id and day = td and end_at is null order by start_at desc limit 1;
+  if open_kind = 'work' and d.last_seen < now() - interval '5 minutes' then
+    perform hrms_close_open(e.id, d.last_seen);
+    insert into hrms_segments(emp, day, kind, start_at, end_at) values (e.id, td, 'idle', d.last_seen, now());
+    insert into hrms_segments(emp, day, kind, start_at) values (e.id, td, 'work', now());
+  end if;
+  update hrms_days set last_seen = now() where emp = e.id and day = td;
+end $$;
+
+-- heartbeat with the time this device was last used: activity on any device keeps the person working
+create or replace function public.hrms_beat(p_token uuid, p_last timestamptz) returns void
+language plpgsql security definer set search_path = public as $$
+declare e public.hrms_employees := hrms_me(p_token); td date := hrms_today(); d public.hrms_days; open_kind text;
+begin
+  perform hrms_lock(e.id);
+  perform hrms_ping(p_token);
+  select * into d from hrms_days where emp = e.id and day = td;
+  if d.emp is null or d.out_at is not null or p_last is null then return; end if;
+  update hrms_days set last_active = greatest(coalesce(last_active, in_at), least(now(), p_last)) where emp = e.id and day = td;
+  if p_last < now() - interval '90 seconds' then return; end if;
+  select kind into open_kind from hrms_segments where emp = e.id and day = td and end_at is null order by start_at desc limit 1;
+  if open_kind = 'idle' then
+    perform hrms_close_open(e.id, now());
+    insert into hrms_segments(emp, day, kind, start_at) values (e.id, td, 'work', now());
+  end if;
+end $$;
+
+create or replace function public.hrms_checkout(p_token uuid) returns void
+language plpgsql security definer set search_path = public as $$
+declare e public.hrms_employees := hrms_me(p_token); td date := hrms_today();
+begin
+  perform hrms_lock(e.id);
+  if not exists (select 1 from hrms_days where emp = e.id and day = td and out_at is null) then raise exception 'You are not checked in'; end if;
+  perform hrms_close_open(e.id, now());
+  update hrms_days set out_at = now(), last_seen = now(), auto_out = false where emp = e.id and day = td;
+  perform hrms_normalize_day(e.id, td);
+end $$;
+
+-- laptop tracker (Chrome extension): one sample a minute, stored only while checked in
+create or replace function public.hrms_track(p_token uuid, p_domain text, p_title text, p_secs int, p_active boolean) returns json
+language plpgsql security definer set search_path = public as $$
+declare e public.hrms_employees := hrms_me(p_token); td date := hrms_today(); d public.hrms_days; open_kind text; last timestamptz;
+begin
+  perform hrms_lock(e.id);
+  select * into d from hrms_days where emp = e.id and day = td;
+  if d.emp is null then return json_build_object('tracking', false, 'reason', 'not_checked_in', 'name', e.name); end if;
+  if d.out_at is not null then return json_build_object('tracking', false, 'reason', 'checked_out', 'name', e.name); end if;
+  select max(at) into last from hrms_tabs where emp = e.id and day = td;
+  if last is not null and last > now() - interval '20 seconds' then return json_build_object('tracking', true, 'name', e.name); end if;
+  insert into hrms_tabs(emp, day, domain, title, secs, active)
+  values (e.id, td, left(coalesce(nullif(lower(trim(p_domain)), ''), 'unknown'), 100), left(coalesce(p_title, ''), 150),
+          least(greatest(coalesce(p_secs, 60), 0), 600), coalesce(p_active, true));
+  perform hrms_ping(p_token);
+  if coalesce(p_active, true) then
+    update hrms_days set last_active = now() where emp = e.id and day = td;
+    select kind into open_kind from hrms_segments where emp = e.id and day = td and end_at is null order by start_at desc limit 1;
+    if open_kind = 'idle' then
+      perform hrms_close_open(e.id, now());
+      insert into hrms_segments(emp, day, kind, start_at) values (e.id, td, 'work', now());
+    end if;
+  end if;
+  return json_build_object('tracking', true, 'name', e.name);
+end $$;
+
+do $$ declare f text; begin
+  foreach f in array array['hrms_lock(text)','hrms_normalize_day(text,date)','hrms_autoclose(text)'] loop
+    execute format('revoke all on function public.%s from public, anon, authenticated', f);
+  end loop;
+  foreach f in array array['hrms_checkin(uuid)','hrms_state(uuid,text,timestamptz)','hrms_ping(uuid)','hrms_beat(uuid,timestamptz)',
+      'hrms_checkout(uuid)','hrms_track(uuid,text,text,integer,boolean)'] loop
+    execute format('revoke all on function public.%s from public', f);
+    execute format('grant execute on function public.%s to anon, authenticated', f);
+  end loop;
+end $$;

@@ -321,6 +321,7 @@ function status(id){
   if(!rec)return S.gen.absent.includes(id)?{k:'bad',l:'Absent'}:{k:'none',l:'Not checked in'};
   if(rec.out!=null)return {k:'out',l:'Checked out '+tm(rec.out)};
   const g=rec.segs[rec.segs.length-1];if(!g)return {k:'work',l:'Working'};
+  if(g.t==='idle'&&id!==ME&&rec.seen&&Date.now()-rec.seen>IDLE_MS&&!tabNow(id))return {k:'idle',l:'Idle · app not open',since:g.s};
   return {k:g.t,l:{work:'Working',break:'On break',idle:'Idle'}[g.t],since:g.s}}
 const chip=st=>`<span class="chip c-${st.k}">${esc(st.l)}${st.since!=null?' · since '+tm(st.since):''}</span>`;
 function attFor(id,k){
@@ -475,7 +476,7 @@ V.me=()=>{const e=me();const cs=callsOn(ME,TK).sort((a,b)=>b.t-a.t);
 V.live=()=>{const list=scope(),depts=['All',...new Set(list.map(e=>e.dept))],sh=list.filter(e=>UI.dept==='All'||e.dept===UI.dept);
   const c={work:0,break:0,idle:0};sh.forEach(e=>{const k=status(e.id).k;if(c[k]!=null)c[k]++});
   return `<div class="head"><div><h1>Live monitor</h1><p>${c.work} working · ${c.break} on break · ${c.idle} idle · updates every 30 seconds</p></div><div class="filters">${depts.map(d=>`<button class="pill${UI.dept===d?' on':''}" data-a="dept" data-v="${esc(d)}">${esc(d)}</button>`).join('')}</div></div>
-  <div style="margin-bottom:14px">${legend}</div><div class="board">${sh.map(liveTicket).join('')}</div>`};
+  <div style="margin-bottom:14px">${legend}</div>${(()=>{const inn=sh.filter(e=>{const r=S.gen.today[e.id];return r&&r.out==null}),tr=inn.filter(e=>tabNow(e.id)).length;return inn.length?`<p class="note" style="margin:-4px 0 14px">Laptop tracker on for <b>${tr} of ${inn.length}</b> people checked in. For everyone else, idle means they have not used the FCS - SEVA screen for 5 minutes, not that they stopped working.</p>`:''})()}<div class="board">${sh.map(liveTicket).join('')}</div>`};
 
 V.activity=()=>{const list=scope(),boss=list.length>1;let who=UI.actWho&&list.some(e=>e.id===UI.actWho)?UI.actWho:(boss?((list.find(e=>tabNow(e.id))||list[0]||{}).id):ME);const day=UI.actDay&&UI.actDay<=TK?UI.actDay:TK;
   fetchAct(who,day);const c=UI.act[who+'|'+day],r=c&&c.r,e=emp(who);
@@ -666,7 +667,7 @@ function tick(){if(!ME)return;const rec=myRec();
   if(rec&&rec.out==null&&!autoIdle&&Date.now()-lastAct>IDLE_MS){const g=rec.segs[rec.segs.length-1];if(g&&g.t==='work'&&g.e==null){autoIdle=true;const at=Math.max(g.s,nowMin()-(Date.now()-lastAct)/60000);g.e=at;rec.segs.push({t:'idle',s:at,e:null});if(!$('#mask.on'))render();api('hrms_state',T({p_kind:'idle',p_at:new Date(lastAct).toISOString()})).catch(()=>{});return}}
   const c=$('#clock');if(c&&rec){c.textContent=clockText(rec);const t=tsum(rec);$('#cA').textContent=hm(t.work);$('#cB').textContent=hm(t.break);$('#cI').textContent=hm(t.idle)}}
 setInterval(tick,1000);
-const ping=()=>{const r=ME&&myRec();if(r&&r.out==null)return api('hrms_ping',T({})).catch(()=>{});return Promise.resolve()};
+const ping=()=>{const r=ME&&myRec();if(r&&r.out==null)return api('hrms_beat',T({p_last:new Date(lastAct).toISOString()})).catch(()=>{});return Promise.resolve()};
 setInterval(()=>{if(!document.hidden)ping()},60000);
 const editing=()=>$('#mask.on')||(document.activeElement&&document.activeElement.closest&&document.activeElement.closest('form'));
 setInterval(()=>{if(ME&&!BUSY&&!document.hidden)load().then(()=>{if(ME&&!editing())render()}).catch(()=>{})},30000);
