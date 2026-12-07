@@ -1470,8 +1470,9 @@ begin
       where dd.out_at is null and dd.last_seen < now() - interval '20 minutes' and coalesce(tb.last_at, '-infinity') < now() - interval '20 minutes'
       union all
       select p.id, p.name, 'idle', 2, 'Idle for ' || floor(extract(epoch from now() - sg.start_at) / 60) || ' min'
-      from ppl p join dd on dd.emp = p.id join sg on sg.emp = p.id
-      where dd.out_at is null and sg.kind = 'idle' and sg.start_at < now() - interval '20 minutes' and dd.last_seen >= now() - interval '20 minutes'
+      from ppl p join dd on dd.emp = p.id join sg on sg.emp = p.id left join tb on tb.emp = p.id
+      where dd.out_at is null and sg.kind = 'idle' and sg.start_at < now() - interval '20 minutes'
+        and (dd.last_seen >= now() - interval '20 minutes' or tb.last_at >= now() - interval '20 minutes')
       union all
       select p.id, p.name, 'break', 2, 'On break for ' || floor(extract(epoch from now() - sg.start_at) / 60) || ' min'
       from ppl p join dd on dd.emp = p.id join sg on sg.emp = p.id

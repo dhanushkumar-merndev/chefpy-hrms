@@ -468,7 +468,7 @@ function myDayCard(){const rec=S.gen.today[ME],st=status(ME),t=tsum(rec),lv=onLe
   <div class="big" id="clock">${clockText(rec)}</div><p class="note" style="margin:6px 0 14px">Active time today · shift target 8h</p><div class="acts">${btns}</div></div>
   <div><div class="stack3" style="margin-bottom:12px"><div><span>Active</span><b id="cA">${hm(t.work)}</b></div><div><span>Break</span><b id="cB">${hm(t.break)}</b></div><div><span>Idle</span><b id="cI">${hm(t.idle)}</b></div></div>
   <div id="myTl">${tl(rec)}</div>${ticks}<div style="margin-top:8px">${legend}</div></div></div>
-  <p class="note">While you are checked in, 5 minutes without mouse, keyboard or touch activity in this app is recorded as idle time.</p></div>`}
+  <p class="note">After 10 minutes without using this app you are asked “Still working?”. If nobody answers within 3 minutes, the time counts as idle. Logged calls count as working time.</p></div>`}
 function clockText(rec){const w=tsum(rec).work*60;const s=Math.floor(w);return pad(Math.floor(s/3600))+':'+pad(Math.floor(s%3600/60))+':'+pad(s%60)}
 
 V.me=()=>{const e=me();const cs=callsOn(ME,TK).sort((a,b)=>b.t-a.t);
