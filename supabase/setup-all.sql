@@ -1106,7 +1106,7 @@ begin
   hi := coalesce(d.out_at, far);
   open_tail := d.out_at is null and exists (select 1 from hrms_segments where emp = p_emp and day = p_day and end_at is null);
   create temp table if not exists _hrms_new(kind text, s timestamptz, e timestamptz) on commit drop;
-  delete from _hrms_new;
+  delete from _hrms_new where true;
   for r in
     with seg as (
       select kind, greatest(start_at, d.in_at) s, least(coalesce(end_at, far), hi) e
@@ -1321,6 +1321,219 @@ begin
     insert into hrms_segments(emp, day, kind, start_at) values (e.id, td, 'idle', idle_from);
   end if;
   return json_build_object('tracking', true, 'name', e.name);
+end $$;
+-- ---------- Dec 7: no waiting for a check-in to close old days, HR alerts, calls count as work, team targets ----------
+create table if not exists public.hrms_flags (day date not null, kind text not null, primary key (day, kind));
+alter table public.hrms_flags enable row level security;
+revoke all on public.hrms_flags from anon, authenticated;
+
+-- forgot to check out: close every earlier day at the last moment the app saw them.
+-- Never waits on someone else's lock (so heartbeats from different people can't block each other).
+create or replace function public.hrms_autoclose(p_emp text default null) returns void
+language plpgsql security definer set search_path = public as $$
+declare d record;
+begin
+  for d in select * from hrms_days where out_at is null and day < hrms_today() and (p_emp is null or emp = p_emp) loop
+    if not pg_try_advisory_xact_lock(hashtext('hrms:' || d.emp)) then continue; end if;
+    if not exists (select 1 from hrms_days where emp = d.emp and day = d.day and out_at is null) then continue; end if;
+    update hrms_segments set end_at = greatest(start_at, d.last_seen) where emp = d.emp and day = d.day and (end_at is null or end_at > d.last_seen);
+    delete from hrms_segments where emp = d.emp and day = d.day and start_at >= d.last_seen and end_at <= start_at;
+    update hrms_days set out_at = greatest(in_at, last_seen), auto_out = true where emp = d.emp and day = d.day;
+    perform hrms_normalize_day(d.emp, d.day);
+    perform hrms_note(d.emp, 'You did not check out on ' || to_char(d.day, 'Dy DD Mon') || '. The day was closed at ' ||
+      to_char(greatest(d.in_at, d.last_seen) at time zone 'Asia/Kolkata', 'FMHH12:MI am') || ', the last time the app was open. Ask HR to correct it if you worked later.', 'attendance');
+    perform hrms_note(x.id, (select name from hrms_employees where id = d.emp) || ' did not check out on ' || to_char(d.day, 'Dy DD Mon') ||
+      '. The day was closed at ' || to_char(greatest(d.in_at, d.last_seen) at time zone 'Asia/Kolkata', 'FMHH12:MI am') ||
+      ', the last time the app was open. Correct it in Attendance if needed.', 'attendance')
+      from hrms_employees x where x.active and x.role in ('admin','hr') and x.id <> d.emp;
+  end loop;
+end $$;
+
+-- people expected to check in every working day: everyone except Admin accounts, plus Admins who check in regularly
+create or replace function public.hrms_regulars() returns setof text
+language sql stable security definer set search_path = public as $$
+  select x.id from hrms_employees x where x.active and (x.role <> 'admin' or
+    (select count(distinct d.day) from hrms_days d where d.emp = x.id and d.day >= hrms_today() - 14) >= 3) $$;
+
+-- once a day, 30 minutes after the late mark, HR and Admin get one note listing who has not checked in
+create or replace function public.hrms_hr_sweep() returns void
+language plpgsql security definer set search_path = public as $$
+declare td date := hrms_today(); late int; mins int; names text;
+begin
+  if extract(isodow from td) = 7 then return; end if;
+  select late_after into late from hrms_settings where id = 1;
+  mins := extract(hour from now() at time zone 'Asia/Kolkata') * 60 + extract(minute from now() at time zone 'Asia/Kolkata');
+  if mins < late + 30 or mins > 20 * 60 then return; end if;
+  if exists (select 1 from hrms_flags where day = td and kind = 'not_in') then return; end if;
+  insert into hrms_flags(day, kind) values (td, 'not_in') on conflict do nothing;
+  if not found then return; end if;
+  select string_agg(x.name, ', ' order by x.name) into names from hrms_employees x
+   where x.id in (select hrms_regulars())
+     and not exists (select 1 from hrms_days d where d.emp = x.id and d.day = td)
+     and not exists (select 1 from hrms_leaves l where l.emp = x.id and l.st = 'approved' and td between l.from_d and l.to_d);
+  if names is null then return; end if;
+  perform hrms_note(a.id, 'Not checked in by ' || to_char(time '00:00' + (late + 30) * interval '1 minute', 'FMHH12:MI am') || ': ' || names ||
+    '. See Dashboard → Needs attention.', 'dash')
+    from hrms_employees a where a.active and a.role in ('admin','hr');
+end $$;
+
+create or replace function public.hrms_login(p_id text, p_pw text) returns json
+language plpgsql security definer set search_path = public, extensions as $$
+declare e public.hrms_employees; t uuid;
+begin
+  select * into e from hrms_employees where id = upper(trim(p_id)) and active;
+  if e.id is null or e.pw_hash <> extensions.crypt(p_pw, e.pw_hash) then
+    perform pg_sleep(0.4);
+    raise exception 'Wrong employee ID or password';
+  end if;
+  delete from hrms_sessions where emp = e.id and expires_at < now();
+  insert into hrms_sessions(emp) values (e.id) returning token into t;
+  if exists (select 1 from hrms_days where out_at is null and day < hrms_today()) then perform hrms_autoclose(); end if;
+  return json_build_object('token', t, 'id', e.id, 'name', e.name, 'role', e.role);
+end $$;
+
+-- heartbeat with the time this device was last used: activity on any device keeps the person working.
+-- Every heartbeat also closes forgotten days and runs the daily HR check, so nothing waits for a check-in.
+create or replace function public.hrms_beat(p_token uuid, p_last timestamptz) returns void
+language plpgsql security definer set search_path = public as $$
+declare e public.hrms_employees := hrms_me(p_token); td date := hrms_today(); d public.hrms_days; open_kind text;
+begin
+  perform hrms_lock(e.id);
+  if exists (select 1 from hrms_days where out_at is null and day < td) then perform hrms_autoclose(); end if;
+  perform hrms_hr_sweep();
+  perform hrms_ping(p_token);
+  select * into d from hrms_days where emp = e.id and day = td;
+  if d.emp is null or d.out_at is not null or p_last is null then return; end if;
+  update hrms_days set last_active = greatest(coalesce(last_active, in_at), least(now(), p_last)) where emp = e.id and day = td;
+  if p_last < now() - interval '90 seconds' then return; end if;
+  select kind into open_kind from hrms_segments where emp = e.id and day = td and end_at is null order by start_at desc limit 1;
+  if open_kind = 'idle' then
+    perform hrms_close_open(e.id, now());
+    insert into hrms_segments(emp, day, kind, start_at) values (e.id, td, 'work', now());
+  end if;
+end $$;
+
+-- a logged call is proof of work: the call's length counts as working time (even if the screen looked idle), and the person is active now
+create or replace function public.hrms_log_call(p_token uuid, p_lead text, p_phone text, p_out text, p_dur int, p_rev numeric, p_note text) returns void
+language plpgsql security definer set search_path = public as $$
+declare e public.hrms_employees := hrms_me(p_token); td date := hrms_today(); d public.hrms_days; dur int; open_kind text;
+begin
+  if coalesce(trim(p_lead), '') = '' then raise exception 'Customer name is required'; end if;
+  dur := case when p_out = 'No answer' then 0 else least(greatest(0, coalesce(p_dur, 0)), 4 * 3600) end;
+  insert into hrms_calls(emp, lead, phone, outcome, dur_sec, rev, note)
+  values (e.id, left(trim(p_lead), 80), left(coalesce(p_phone, ''), 20), p_out, dur,
+          case when p_out = 'Converted' then greatest(0, coalesce(p_rev, 0)) else 0 end, left(coalesce(p_note, ''), 120));
+  if p_out = 'Converted' and e.mgr is not null then
+    perform hrms_note(e.mgr, e.name || ' booked ' || hrms_fmt_inr(coalesce(p_rev, 0)) || ' with ' || trim(p_lead) || '.', 'sales');
+  end if;
+  perform hrms_lock(e.id);
+  select * into d from hrms_days where emp = e.id and day = td;
+  if d.emp is null or d.out_at is not null then return; end if;
+  if dur > 0 then
+    insert into hrms_segments(emp, day, kind, start_at, end_at) values (e.id, td, 'work', greatest(d.in_at, now() - dur * interval '1 second'), now());
+    perform hrms_normalize_day(e.id, td);
+  end if;
+  select kind into open_kind from hrms_segments where emp = e.id and day = td and end_at is null order by start_at desc limit 1;
+  if open_kind = 'idle' then
+    perform hrms_close_open(e.id, now());
+    insert into hrms_segments(emp, day, kind, start_at) values (e.id, td, 'work', now());
+  end if;
+  delete from hrms_segments where emp = e.id and day = td and end_at is not null and end_at <= start_at;
+  update hrms_days set last_active = now(), last_seen = now() where emp = e.id and day = td;
+end $$;
+
+-- HR, Admin and sales managers: who needs attention right now
+create or replace function public.hrms_alerts(p_token uuid) returns json
+language plpgsql stable security definer set search_path = public as $$
+declare e public.hrms_employees := hrms_me(p_token); td date := hrms_today(); late int; mins int; pd date; out json;
+begin
+  if e.role not in ('admin','hr','manager') then raise exception 'Only HR, Admin or a manager can see this'; end if;
+  select late_after into late from hrms_settings where id = 1;
+  mins := extract(hour from now() at time zone 'Asia/Kolkata') * 60 + extract(minute from now() at time zone 'Asia/Kolkata');
+  select max(day) into pd from hrms_days where day < td;
+  with ppl as (select x.* from hrms_employees x where x.id in (select hrms_scope(e)) and x.id in (select hrms_regulars())),
+    dd as (select * from hrms_days where day = td),
+    lv as (select distinct emp from hrms_leaves where st = 'approved' and td between from_d and to_d),
+    tb as (select emp, max(at) last_at, count(*) n from hrms_tabs where day = td group by emp),
+    sg as (select distinct on (emp) emp, kind, start_at from hrms_segments where day = td and end_at is null order by emp, start_at desc),
+    cl as (select emp, count(*) n from hrms_calls where day = td group by emp),
+    rows as (
+      select p.id emp, p.name, 'not_in' kind, 1 sev,
+        'Not checked in' || case when (p.last_login at time zone 'Asia/Kolkata')::date = td
+          then ' · signed in at ' || to_char(p.last_login at time zone 'Asia/Kolkata', 'FMHH12:MI am') || ' but did not tap Check in' else '' end txt
+      from ppl p where extract(isodow from td) <> 7 and mins >= late
+        and not exists (select 1 from dd where dd.emp = p.id) and not exists (select 1 from lv where lv.emp = p.id)
+      union all
+      select p.id, p.name, 'away', 1, 'Checked in, but FCS - SEVA closed for ' || floor(extract(epoch from now() - dd.last_seen) / 60) ||
+        ' min and no tracker running'
+      from ppl p join dd on dd.emp = p.id left join tb on tb.emp = p.id
+      where dd.out_at is null and dd.last_seen < now() - interval '20 minutes' and coalesce(tb.last_at, '-infinity') < now() - interval '20 minutes'
+      union all
+      select p.id, p.name, 'idle', 2, 'Idle for ' || floor(extract(epoch from now() - sg.start_at) / 60) || ' min'
+      from ppl p join dd on dd.emp = p.id join sg on sg.emp = p.id
+      where dd.out_at is null and sg.kind = 'idle' and sg.start_at < now() - interval '20 minutes' and dd.last_seen >= now() - interval '20 minutes'
+      union all
+      select p.id, p.name, 'break', 2, 'On break for ' || floor(extract(epoch from now() - sg.start_at) / 60) || ' min'
+      from ppl p join dd on dd.emp = p.id join sg on sg.emp = p.id
+      where dd.out_at is null and sg.kind = 'break' and sg.start_at < now() - interval '45 minutes'
+      union all
+      select p.id, p.name, 'calls', 2, 'Only ' || coalesce(cl.n, 0) || ' call' || case when coalesce(cl.n, 0) = 1 then '' else 's' end ||
+        ' logged today · daily target ' || round(coalesce(t.calls, 900) / 26.0)
+      from ppl p join dd on dd.emp = p.id left join cl on cl.emp = p.id left join hrms_targets t on t.emp = p.id
+      where p.role = 'sales' and now() - dd.in_at > interval '2 hours'
+        and coalesce(cl.n, 0) < 0.5 * round(coalesce(t.calls, 900) / 26.0) * least(1, extract(epoch from now() - dd.in_at) / (8 * 3600))
+      union all
+      select p.id, p.name, 'tracker', 3, 'No tracker today (laptop extension or phone app)'
+      from ppl p join dd on dd.emp = p.id left join tb on tb.emp = p.id
+      where tb.n is null and now() - dd.in_at > interval '30 minutes'
+      union all
+      select p.id, p.name, 'auto_out', 3, 'Did not check out on ' || to_char(d2.day, 'Dy DD Mon') || ' · closed at ' ||
+        to_char(d2.out_at at time zone 'Asia/Kolkata', 'FMHH12:MI am')
+      from ppl p join hrms_days d2 on d2.emp = p.id and d2.day = pd and d2.auto_out)
+  select coalesce(json_agg(json_build_object('emp', emp, 'name', name, 'kind', kind, 'sev', sev, 'text', txt) order by sev, name), '[]'::json)
+    into out from rows;
+  return out;
+end $$;
+
+-- targets: HR can set them too; one form sets the same monthly target for the whole sales team
+create or replace function public.hrms_set_target(p_token uuid, p_emp text, p_calls int, p_talk int, p_conv int, p_rev numeric) returns void
+language plpgsql security definer set search_path = public as $$
+declare e public.hrms_employees := hrms_me(p_token);
+begin
+  if not (e.role in ('admin','hr') or (e.role = 'manager' and exists (select 1 from hrms_employees where id = p_emp and mgr = e.id))) then
+    raise exception 'You cannot set this target'; end if;
+  if least(p_calls, p_talk, p_conv) < 0 or p_rev < 0 then raise exception 'Targets cannot be negative'; end if;
+  insert into hrms_targets(emp, calls, talk, conv, rev) values (p_emp, p_calls, p_talk, p_conv, p_rev)
+  on conflict (emp) do update set calls = excluded.calls, talk = excluded.talk, conv = excluded.conv, rev = excluded.rev;
+  perform hrms_note(p_emp, e.name || ' set your ' || to_char(hrms_today(), 'FMMonth') || ' target: ' || p_calls || ' calls, ' || p_conv ||
+                    ' bookings, ' || hrms_fmt_inr(p_rev) || ' revenue.', 'sales');
+end $$;
+
+create or replace function public.hrms_set_team_target(p_token uuid, p_calls int, p_talk int, p_conv int, p_rev numeric) returns int
+language plpgsql security definer set search_path = public as $$
+declare e public.hrms_employees := hrms_me(p_token); n int := 0; x record;
+begin
+  if e.role not in ('admin','hr','manager') then raise exception 'You cannot set targets'; end if;
+  if least(p_calls, p_talk, p_conv) < 0 or p_rev < 0 then raise exception 'Targets cannot be negative'; end if;
+  for x in select id from hrms_employees where active and role = 'sales' and id in (select hrms_scope(e)) loop
+    insert into hrms_targets(emp, calls, talk, conv, rev) values (x.id, p_calls, p_talk, p_conv, p_rev)
+    on conflict (emp) do update set calls = excluded.calls, talk = excluded.talk, conv = excluded.conv, rev = excluded.rev;
+    perform hrms_note(x.id, e.name || ' set the team''s ' || to_char(hrms_today(), 'FMMonth') || ' target for each executive: ' || p_calls || ' calls, ' ||
+      p_conv || ' bookings, ' || hrms_fmt_inr(p_rev) || ' revenue.', 'sales');
+    n := n + 1;
+  end loop;
+  return n;
+end $$;
+
+do $$ declare f text; begin
+  foreach f in array array['hrms_regulars()','hrms_hr_sweep()','hrms_autoclose(text)'] loop
+    execute format('revoke all on function public.%s from public, anon, authenticated', f);
+  end loop;
+  foreach f in array array['hrms_login(text,text)','hrms_beat(uuid,timestamptz)','hrms_log_call(uuid,text,text,text,integer,numeric,text)',
+      'hrms_alerts(uuid)','hrms_set_target(uuid,text,integer,integer,integer,numeric)','hrms_set_team_target(uuid,integer,integer,integer,numeric)'] loop
+    execute format('revoke all on function public.%s from public', f);
+    execute format('grant execute on function public.%s to anon, authenticated', f);
+  end loop;
 end $$;
 -- Starting data: settings + the Chefpy team (sample people; replace with real staff in the Team screen)
 insert into public.hrms_settings(id) values (1) on conflict (id) do nothing;
