@@ -415,7 +415,7 @@ const W0=480,W1=1260;
 function tl(rec){if(!rec)return `<div class="tl"></div>`;
   return `<div class="tl">${rec.segs.map(g=>{const a=Math.max(W0,g.s),b=Math.min(W1,endOf(rec,g));if(b<=a)return '';return `<i class="${g.t}" style="left:${(a-W0)/(W1-W0)*100}%;width:${(b-a)/(W1-W0)*100}%" title="${g.t} ${tm(g.s)}–${tm(endOf(rec,g))}"></i>`}).join('')}</div>`}
 const ticks=`<div class="ticks"><span>8am</span><span>11am</span><span>2pm</span><span>5pm</span><span>8pm</span></div>`;
-const legend=`<div class="legend"><span style="--c:var(--work)">Working</span><span style="--c:var(--brk)">Break</span><span style="--c:var(--idle)">Idle (no activity 5 min)</span></div>`;
+const legend=`<div class="legend"><span style="--c:var(--work)">Working</span><span style="--c:var(--brk)">Break</span><span style="--c:var(--idle)">Idle (no answer to “Still working?”, or app closed)</span></div>`;
 const kpi=(l,v,s)=>`<div class="kpi"><span>${l}</span><b>${v}</b>${s?`<small>${s}</small>`:''}</div>`;
 const bar=(p,g)=>`<div class="bar${g?' g':''}"><i style="width:${p}%"></i></div>`;
 const empOpts=(list,sel,all)=>(all?`<option value="all">Everyone</option>`:'')+list.map(e=>`<option value="${e.id}"${e.id===sel?' selected':''}>${esc(e.name)}</option>`).join('');
