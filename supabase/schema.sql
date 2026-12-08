@@ -1536,3 +1536,284 @@ do $$ declare f text; begin
     execute format('grant execute on function public.%s to anon, authenticated', f);
   end loop;
 end $$;
+-- ---------- Dec 8: employee-wise roster (weekly off with effective dates and history) ----------
+create table if not exists public.hrms_roster (
+  id bigserial primary key,
+  emp text not null references public.hrms_employees(id) on delete cascade,
+  eff_from date not null,
+  off smallint[] not null,
+  note text not null default '',
+  src text not null default 'admin' check (src in ('initial','admin','request','auto')),
+  by_emp text,
+  at timestamptz not null default now(),
+  cancelled_at timestamptz,
+  cancelled_by text);
+create index if not exists hrms_roster_emp_idx on public.hrms_roster(emp, eff_from);
+alter table public.hrms_roster enable row level security;
+revoke all on public.hrms_roster from anon, authenticated;
+
+create table if not exists public.hrms_roster_req (
+  id bigserial primary key,
+  emp text not null references public.hrms_employees(id) on delete cascade,
+  eff_from date not null,
+  until date,
+  off smallint[] not null,
+  reason text not null default '',
+  st text not null default 'pending' check (st in ('pending','approved','rejected','withdrawn')),
+  at timestamptz not null default now(),
+  by_emp text,
+  decided_at timestamptz,
+  reply text not null default '');
+alter table public.hrms_roster_req enable row level security;
+revoke all on public.hrms_roster_req from anon, authenticated;
+
+-- everyone's weekly off as it is today becomes the first roster record (applies to all earlier dates)
+insert into public.hrms_roster(emp, eff_from, off, note, src)
+select x.id, date '2000-01-01', x.weekly_off, 'Weekly off when roster history started', 'initial'
+  from public.hrms_employees x where not exists (select 1 from public.hrms_roster r where r.emp = x.id);
+
+-- the weekly off pattern that applies to one person on one date: the latest record effective on or before it
+create or replace function public.hrms_off_on(p_emp text, p_day date) returns smallint[]
+language sql stable security definer set search_path = public as $$
+  select coalesce(
+    (select r.off from hrms_roster r where r.emp = p_emp and r.eff_from <= p_day and r.cancelled_at is null order by r.eff_from desc, r.id desc limit 1),
+    (select weekly_off from hrms_employees where id = p_emp), '{0}') $$;
+
+create or replace function public.hrms_is_off(p_emp text, p_day date) returns boolean
+language sql stable security definer set search_path = public as $$
+  select extract(dow from p_day)::smallint = any (hrms_off_on(p_emp, p_day)) $$;
+
+-- leave day counts follow the roster in force on each date
+create or replace function public.hrms_emp_workdays(p_emp text, a date, b date) returns int
+language sql stable security definer set search_path = public as $$
+  select count(*)::int from generate_series(a, b, interval '1 day') g where not hrms_is_off(p_emp, g::date) $$;
+
+create or replace function public.hrms_days_txt(d smallint[]) returns text
+language sql immutable set search_path = public as $$
+  select coalesce(string_agg((array['Sunday','Monday','Tuesday','Wednesday','Thursday','Friday','Saturday'])[x + 1], ', ' order by (x + 6) % 7), 'no weekly off')
+    from unnest(d) x $$;
+
+-- core: record a weekly off change for one person (never edits or deletes earlier records)
+create or replace function public.hrms_roster_apply(p_by text, p_emp text, p_from date, p_days int[], p_until date, p_note text, p_src text)
+returns bigint language plpgsql security definer set search_path = public as $$
+declare d smallint[]; back smallint[]; rid bigint; td date := hrms_today(); first_rec boolean; x public.hrms_employees; paid text; txt text;
+begin
+  select * into x from hrms_employees where id = p_emp and active;
+  if x.id is null then raise exception 'Employee not found'; end if;
+  if p_from is null then raise exception 'Choose the date the change starts'; end if;
+  if exists (select 1 from unnest(coalesce(p_days, '{}')) v where v < 0 or v > 6) then raise exception 'Unknown day'; end if;
+  select coalesce(array_agg(distinct v::smallint order by v::smallint), '{}') into d from unnest(coalesce(p_days, '{}')) v;
+  if cardinality(d) > 6 then raise exception 'Leave at least one working day'; end if;
+  if p_until is not null and p_until < p_from then raise exception 'The end date is before the start date'; end if;
+  if p_until is not null and p_until > p_from + 366 then raise exception 'A temporary change can last at most a year'; end if;
+  first_rec := not exists (select 1 from hrms_roster where emp = p_emp and cancelled_at is null);
+  if first_rec and exists (select 1 from hrms_days where emp = p_emp) then
+    -- someone with history but no roster yet: keep their current weekly off for all earlier dates
+    insert into hrms_roster(emp, eff_from, off, note, src) values (p_emp, date '2000-01-01', x.weekly_off, 'Weekly off when roster history started', 'initial');
+    first_rec := false;
+  end if;
+  if first_rec then
+    p_from := date '2000-01-01'; p_until := null;
+  else
+    if p_from < (date_trunc('month', td) - interval '1 month')::date then
+      raise exception 'A roster change can start at most one month back (from %)', to_char((date_trunc('month', td) - interval '1 month')::date, 'DD Mon YYYY'); end if;
+    select min(ym) into paid from hrms_payouts where emp = p_emp and ym >= to_char(p_from, 'YYYY-MM');
+    if paid is not null then
+      raise exception '%''s salary for % is already paid, so the roster for that month cannot change. Choose a date after it.',
+        x.name, to_char(to_date(paid || '-01', 'YYYY-MM-DD'), 'FMMonth YYYY'); end if;
+    if p_until is null and hrms_off_on(p_emp, p_from) is not distinct from d
+       and not exists (select 1 from hrms_roster where emp = p_emp and cancelled_at is null and eff_from > p_from) then
+      return null; end if;
+  end if;
+  if p_until is not null then back := hrms_off_on(p_emp, p_until + 1); end if;
+  insert into hrms_roster(emp, eff_from, off, note, src, by_emp) values (p_emp, p_from, d, left(coalesce(p_note, ''), 200), case when first_rec then 'initial' else p_src end, p_by)
+    returning id into rid;
+  if p_until is not null then
+    insert into hrms_roster(emp, eff_from, off, note, src, by_emp, at)
+    values (p_emp, p_until + 1, back, 'Back to the usual weekly off after the change ending ' || to_char(p_until, 'DD Mon'), 'auto', p_by,
+            (select at from hrms_roster where id = rid));
+  end if;
+  update hrms_employees set weekly_off = hrms_off_on(p_emp, td) where id = p_emp;
+  txt := hrms_days_txt(d);
+  if not first_rec and p_by is distinct from p_emp then
+    perform hrms_note(p_emp, 'Your weekly off ' || case when p_from <= td then 'is now ' else 'from ' || to_char(p_from, 'Dy DD Mon') || ' will be ' end || txt ||
+      case when p_until is not null then ' until ' || to_char(p_until, 'Dy DD Mon') || ', then ' || hrms_days_txt(back) else '' end || '. See Roster.', 'roster');
+  end if;
+  return rid;
+end $$;
+
+create or replace function public.hrms_set_roster(p_token uuid, p_emp text, p_from date, p_days int[], p_until date default null, p_note text default '')
+returns bigint language plpgsql security definer set search_path = public as $$
+declare e public.hrms_employees := hrms_me(p_token);
+begin
+  if e.role not in ('admin','hr') then raise exception 'Only Admin or HR can change the roster'; end if;
+  return hrms_roster_apply(e.id, p_emp, p_from, p_days, p_until, p_note, 'admin');
+end $$;
+
+-- the old Team form: the change starts today
+create or replace function public.hrms_set_weekly_off(p_token uuid, p_emp text, p_days int[]) returns void
+language plpgsql security definer set search_path = public as $$
+declare e public.hrms_employees := hrms_me(p_token);
+begin
+  if e.role not in ('admin','hr') then raise exception 'Only HR or Admin can set weekly off'; end if;
+  perform hrms_roster_apply(e.id, p_emp, hrms_today(), p_days, null, 'Set in Team', 'admin');
+end $$;
+
+-- a scheduled (future) change can be cancelled; the record stays, marked cancelled
+create or replace function public.hrms_cancel_roster(p_token uuid, p_id bigint) returns void
+language plpgsql security definer set search_path = public as $$
+declare e public.hrms_employees := hrms_me(p_token); r public.hrms_roster;
+begin
+  if e.role not in ('admin','hr') then raise exception 'Only Admin or HR can change the roster'; end if;
+  select * into r from hrms_roster where id = p_id and cancelled_at is null;
+  if r.id is null then raise exception 'Roster record not found'; end if;
+  if r.eff_from <= hrms_today() or r.src = 'initial' then raise exception 'Only a change that has not started yet can be cancelled. To change it, add a new roster change.'; end if;
+  update hrms_roster set cancelled_at = now(), cancelled_by = e.id
+   where (id = r.id or (emp = r.emp and src = 'auto' and at = r.at and eff_from > hrms_today())) and cancelled_at is null;
+  if r.emp <> e.id then
+    perform hrms_note(r.emp, e.name || ' cancelled the weekly off change planned from ' || to_char(r.eff_from, 'Dy DD Mon') || '.', 'roster');
+  end if;
+end $$;
+
+-- employees ask; Admin or HR approves
+create or replace function public.hrms_request_roster(p_token uuid, p_from date, p_days int[], p_until date, p_reason text) returns void
+language plpgsql security definer set search_path = public as $$
+declare e public.hrms_employees := hrms_me(p_token); d smallint[];
+begin
+  if p_from is null or p_from < hrms_today() then raise exception 'The change must start today or later'; end if;
+  if p_until is not null and p_until < p_from then raise exception 'The end date is before the start date'; end if;
+  if coalesce(trim(p_reason), '') = '' then raise exception 'Please give a reason'; end if;
+  if exists (select 1 from unnest(coalesce(p_days, '{}')) v where v < 0 or v > 6) then raise exception 'Unknown day'; end if;
+  select coalesce(array_agg(distinct v::smallint order by v::smallint), '{}') into d from unnest(coalesce(p_days, '{}')) v;
+  if cardinality(d) = 0 or cardinality(d) > 6 then raise exception 'Choose your weekly off day(s)'; end if;
+  if exists (select 1 from hrms_roster_req where emp = e.id and st = 'pending') then raise exception 'You already have a request waiting. Withdraw it first to send a new one.'; end if;
+  insert into hrms_roster_req(emp, eff_from, until, off, reason) values (e.id, p_from, p_until, d, left(trim(p_reason), 200));
+  perform hrms_note(x.id, e.name || ' asked to change weekly off to ' || hrms_days_txt(d) || ' from ' || to_char(p_from, 'Dy DD Mon') ||
+    case when p_until is not null then ' until ' || to_char(p_until, 'Dy DD Mon') else '' end || '. Approve or reject it in Roster.', 'roster')
+    from hrms_employees x where x.active and x.role in ('admin','hr') and x.id <> e.id;
+end $$;
+
+create or replace function public.hrms_withdraw_roster_req(p_token uuid, p_id bigint) returns void
+language plpgsql security definer set search_path = public as $$
+declare e public.hrms_employees := hrms_me(p_token);
+begin
+  update hrms_roster_req set st = 'withdrawn', decided_at = now() where id = p_id and emp = e.id and st = 'pending';
+  if not found then raise exception 'Request not found'; end if;
+end $$;
+
+create or replace function public.hrms_decide_roster(p_token uuid, p_id bigint, p_ok boolean, p_reply text default '') returns void
+language plpgsql security definer set search_path = public as $$
+declare e public.hrms_employees := hrms_me(p_token); q public.hrms_roster_req;
+begin
+  if e.role not in ('admin','hr') then raise exception 'Only Admin or HR can approve roster changes'; end if;
+  select * into q from hrms_roster_req where id = p_id and st = 'pending' for update;
+  if q.id is null then raise exception 'Request not found or already decided'; end if;
+  if q.emp = e.id and e.role <> 'admin' then raise exception 'Someone else must approve your own request'; end if;
+  if p_ok then
+    perform hrms_roster_apply(e.id, q.emp, greatest(q.eff_from, hrms_today()), q.off, q.until, 'Approved request: ' || q.reason, 'request');
+  end if;
+  update hrms_roster_req set st = case when p_ok then 'approved' else 'rejected' end, by_emp = e.id, decided_at = now(), reply = left(coalesce(p_reply, ''), 200)
+   where id = q.id;
+  perform hrms_note(q.emp, e.name || case when p_ok then ' approved' else ' rejected' end || ' your weekly off change to ' || hrms_days_txt(q.off) ||
+    ' from ' || to_char(q.eff_from, 'Dy DD Mon') || case when coalesce(p_reply, '') <> '' then ': ' || p_reply else '' end || '.', 'roster');
+end $$;
+
+-- roster records and requests the person may see (Admin/HR: everyone; manager: their team; others: themselves)
+create or replace function public.hrms_roster_data(p_token uuid) returns json
+language plpgsql stable security definer set search_path = public as $$
+declare e public.hrms_employees := hrms_me(p_token);
+begin
+  return json_build_object(
+    'roster', (select coalesce(json_agg(json_build_object('id', r.id, 'emp', r.emp, 'from', r.eff_from, 'off', r.off, 'note', r.note, 'src', r.src,
+        'by', r.by_emp, 'at', r.at, 'cancelled', r.cancelled_at, 'cby', r.cancelled_by) order by r.emp, r.eff_from, r.id), '[]')
+        from hrms_roster r where r.emp in (select hrms_scope(e))),
+    'requests', (select coalesce(json_agg(json_build_object('id', q.id, 'emp', q.emp, 'from', q.eff_from, 'until', q.until, 'off', q.off, 'reason', q.reason,
+        'st', q.st, 'at', q.at, 'by', q.by_emp, 'decided', q.decided_at, 'reply', q.reply) order by q.at desc), '[]')
+        from hrms_roster_req q where q.emp = e.id or (e.role in ('admin','hr') and q.emp in (select hrms_scope(e)))));
+end $$;
+
+-- alerts and the daily HR note follow each person's own weekly off (not Sunday for everyone)
+create or replace function public.hrms_hr_sweep() returns void
+language plpgsql security definer set search_path = public as $$
+declare td date := hrms_today(); late int; mins int; names text;
+begin
+  select late_after into late from hrms_settings where id = 1;
+  mins := extract(hour from now() at time zone 'Asia/Kolkata') * 60 + extract(minute from now() at time zone 'Asia/Kolkata');
+  if mins < late + 30 or mins > 20 * 60 then return; end if;
+  if exists (select 1 from hrms_flags where day = td and kind = 'not_in') then return; end if;
+  insert into hrms_flags(day, kind) values (td, 'not_in') on conflict do nothing;
+  if not found then return; end if;
+  select string_agg(x.name, ', ' order by x.name) into names from hrms_employees x
+   where x.id in (select hrms_regulars()) and not hrms_is_off(x.id, td)
+     and not exists (select 1 from hrms_days d where d.emp = x.id and d.day = td)
+     and not exists (select 1 from hrms_leaves l where l.emp = x.id and l.st = 'approved' and td between l.from_d and l.to_d);
+  if names is null then return; end if;
+  perform hrms_note(a.id, 'Not checked in by ' || to_char(time '00:00' + (late + 30) * interval '1 minute', 'FMHH12:MI am') || ': ' || names ||
+    '. See Dashboard → Needs attention.', 'dash')
+    from hrms_employees a where a.active and a.role in ('admin','hr');
+end $$;
+
+create or replace function public.hrms_alerts(p_token uuid) returns json
+language plpgsql stable security definer set search_path = public as $$
+declare e public.hrms_employees := hrms_me(p_token); td date := hrms_today(); late int; mins int; pd date; out json;
+begin
+  if e.role not in ('admin','hr','manager') then raise exception 'Only HR, Admin or a manager can see this'; end if;
+  select late_after into late from hrms_settings where id = 1;
+  mins := extract(hour from now() at time zone 'Asia/Kolkata') * 60 + extract(minute from now() at time zone 'Asia/Kolkata');
+  select max(day) into pd from hrms_days where day < td;
+  with ppl as (select x.* from hrms_employees x where x.id in (select hrms_scope(e)) and x.id in (select hrms_regulars())),
+    dd as (select * from hrms_days where day = td),
+    lv as (select distinct emp from hrms_leaves where st = 'approved' and td between from_d and to_d),
+    tb as (select emp, max(at) last_at, count(*) n from hrms_tabs where day = td group by emp),
+    sg as (select distinct on (emp) emp, kind, start_at from hrms_segments where day = td and end_at is null order by emp, start_at desc),
+    cl as (select emp, count(*) n from hrms_calls where day = td group by emp),
+    rows as (
+      select p.id emp, p.name, 'not_in' kind, 1 sev,
+        'Not checked in' || case when (p.last_login at time zone 'Asia/Kolkata')::date = td
+          then ' · signed in at ' || to_char(p.last_login at time zone 'Asia/Kolkata', 'FMHH12:MI am') || ' but did not tap Check in' else '' end txt
+      from ppl p where not hrms_is_off(p.id, td) and mins >= late
+        and not exists (select 1 from dd where dd.emp = p.id) and not exists (select 1 from lv where lv.emp = p.id)
+      union all
+      select p.id, p.name, 'away', 1, 'Checked in, but FCS - SEVA closed for ' || floor(extract(epoch from now() - dd.last_seen) / 60) ||
+        ' min and no tracker running'
+      from ppl p join dd on dd.emp = p.id left join tb on tb.emp = p.id
+      where dd.out_at is null and dd.last_seen < now() - interval '20 minutes' and coalesce(tb.last_at, '-infinity') < now() - interval '20 minutes'
+      union all
+      select p.id, p.name, 'idle', 2, 'Idle for ' || floor(extract(epoch from now() - sg.start_at) / 60) || ' min'
+      from ppl p join dd on dd.emp = p.id join sg on sg.emp = p.id left join tb on tb.emp = p.id
+      where dd.out_at is null and sg.kind = 'idle' and sg.start_at < now() - interval '20 minutes'
+        and (dd.last_seen >= now() - interval '20 minutes' or tb.last_at >= now() - interval '20 minutes')
+      union all
+      select p.id, p.name, 'break', 2, 'On break for ' || floor(extract(epoch from now() - sg.start_at) / 60) || ' min'
+      from ppl p join dd on dd.emp = p.id join sg on sg.emp = p.id
+      where dd.out_at is null and sg.kind = 'break' and sg.start_at < now() - interval '45 minutes'
+      union all
+      select p.id, p.name, 'calls', 2, 'Only ' || coalesce(cl.n, 0) || ' call' || case when coalesce(cl.n, 0) = 1 then '' else 's' end ||
+        ' logged today · daily target ' || round(coalesce(t.calls, 900) / 26.0)
+      from ppl p join dd on dd.emp = p.id left join cl on cl.emp = p.id left join hrms_targets t on t.emp = p.id
+      where p.role = 'sales' and now() - dd.in_at > interval '2 hours'
+        and coalesce(cl.n, 0) < 0.5 * round(coalesce(t.calls, 900) / 26.0) * least(1, extract(epoch from now() - dd.in_at) / (8 * 3600))
+      union all
+      select p.id, p.name, 'tracker', 3, 'No tracker today (laptop extension or phone app)'
+      from ppl p join dd on dd.emp = p.id left join tb on tb.emp = p.id
+      where tb.n is null and now() - dd.in_at > interval '30 minutes'
+      union all
+      select p.id, p.name, 'auto_out', 3, 'Did not check out on ' || to_char(d2.day, 'Dy DD Mon') || ' · closed at ' ||
+        to_char(d2.out_at at time zone 'Asia/Kolkata', 'FMHH12:MI am')
+      from ppl p join hrms_days d2 on d2.emp = p.id and d2.day = pd and d2.auto_out)
+  select coalesce(json_agg(json_build_object('emp', emp, 'name', name, 'kind', kind, 'sev', sev, 'text', txt) order by sev, name), '[]'::json)
+    into out from rows;
+  return out;
+end $$;
+
+do $$ declare f text; begin
+  foreach f in array array['hrms_roster_apply(text,text,date,integer[],date,text,text)','hrms_off_on(text,date)','hrms_is_off(text,date)','hrms_days_txt(smallint[])'] loop
+    execute format('revoke all on function public.%s from public, anon, authenticated', f);
+  end loop;
+  foreach f in array array['hrms_set_roster(uuid,text,date,integer[],date,text)','hrms_set_weekly_off(uuid,text,integer[])','hrms_cancel_roster(uuid,bigint)',
+      'hrms_request_roster(uuid,date,integer[],date,text)','hrms_withdraw_roster_req(uuid,bigint)','hrms_decide_roster(uuid,bigint,boolean,text)',
+      'hrms_roster_data(uuid)','hrms_alerts(uuid)'] loop
+    execute format('revoke all on function public.%s from public', f);
+    execute format('grant execute on function public.%s to anon, authenticated', f);
+  end loop;
+end $$;
