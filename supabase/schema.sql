@@ -1817,3 +1817,131 @@ do $$ declare f text; begin
     execute format('grant execute on function public.%s to anon, authenticated', f);
   end loop;
 end $$;
+-- ---------- Dec 8 (2): rotational roster (weekly off that changes week by week in a repeating cycle) ----------
+alter table public.hrms_roster add column if not exists weeks jsonb;   -- null = fixed; else [[2],[3],[4]]: week 1, week 2, ... repeating
+alter table public.hrms_roster add column if not exists anchor date;   -- the week the cycle counts from (default: eff_from)
+
+-- the record in force on a date
+create or replace function public.hrms_roster_at(p_emp text, p_day date) returns public.hrms_roster
+language sql stable security definer set search_path = public as $$
+  select r.* from hrms_roster r where r.emp = p_emp and r.eff_from <= p_day and r.cancelled_at is null order by r.eff_from desc, r.id desc limit 1 $$;
+
+create or replace function public.hrms_off_on(p_emp text, p_day date) returns smallint[]
+language plpgsql stable security definer set search_path = public as $$
+declare r public.hrms_roster := hrms_roster_at(p_emp, p_day); n int; i int;
+begin
+  if r.id is null then return coalesce((select weekly_off from hrms_employees where id = p_emp), '{0}'); end if;
+  if r.weeks is null or jsonb_array_length(r.weeks) = 0 then return r.off; end if;
+  n := jsonb_array_length(r.weeks);
+  i := (((date_trunc('week', p_day)::date - date_trunc('week', coalesce(r.anchor, r.eff_from))::date) / 7) % n + n) % n;
+  return (select coalesce(array_agg(v::smallint order by v::smallint), '{}') from jsonb_array_elements_text(r.weeks -> i) v);
+end $$;
+
+create or replace function public.hrms_roster_txt(r public.hrms_roster) returns text
+language sql stable set search_path = public as $$
+  select case when r.weeks is null then hrms_days_txt(r.off)
+    else 'rotating weekly: ' || (select string_agg(hrms_days_txt((select coalesce(array_agg(v::smallint), '{}') from jsonb_array_elements_text(w) v)), ' → ' order by o)
+                                   from jsonb_array_elements(r.weeks) with ordinality t(w, o)) end $$;
+
+-- core with an optional rotation (p_weeks); the older 7-argument version calls this one
+create or replace function public.hrms_roster_apply_w(p_by text, p_emp text, p_from date, p_days int[], p_weeks jsonb, p_until date, p_note text, p_src text)
+returns bigint language plpgsql security definer set search_path = public as $$
+declare d smallint[]; rid bigint; td date := hrms_today(); first_rec boolean; x public.hrms_employees; paid text; cur public.hrms_roster; back public.hrms_roster;
+  w jsonb; wk jsonb; nw int; txt text;
+begin
+  select * into x from hrms_employees where id = p_emp and active;
+  if x.id is null then raise exception 'Employee not found'; end if;
+  if p_from is null then raise exception 'Choose the date the change starts'; end if;
+  if p_weeks is not null and jsonb_typeof(p_weeks) = 'array' and jsonb_array_length(p_weeks) > 0 then
+    nw := jsonb_array_length(p_weeks);
+    if nw < 2 or nw > 6 then raise exception 'A rotation needs 2 to 6 weeks'; end if;
+    w := '[]'::jsonb;
+    for wk in select value from jsonb_array_elements(p_weeks) loop
+      if jsonb_typeof(wk) <> 'array' then raise exception 'Unknown rotation'; end if;
+      if exists (select 1 from jsonb_array_elements_text(wk) v where v !~ '^[0-6]$') then raise exception 'Unknown day'; end if;
+      if (select count(distinct v) from jsonb_array_elements_text(wk) v) > 6 then raise exception 'Leave at least one working day each week'; end if;
+      w := w || jsonb_build_array((select coalesce(jsonb_agg(distinct v::int), '[]'::jsonb) from jsonb_array_elements_text(wk) v));
+    end loop;
+    select coalesce(array_agg(v::smallint order by v::smallint), '{}') into d from jsonb_array_elements_text(w -> 0) v;
+  else
+    w := null;
+    if exists (select 1 from unnest(coalesce(p_days, '{}')) v where v < 0 or v > 6) then raise exception 'Unknown day'; end if;
+    select coalesce(array_agg(distinct v::smallint order by v::smallint), '{}') into d from unnest(coalesce(p_days, '{}')) v;
+    if cardinality(d) > 6 then raise exception 'Leave at least one working day'; end if;
+  end if;
+  if p_until is not null and p_until < p_from then raise exception 'The end date is before the start date'; end if;
+  if p_until is not null and p_until > p_from + 366 then raise exception 'A temporary change can last at most a year'; end if;
+  first_rec := not exists (select 1 from hrms_roster where emp = p_emp and cancelled_at is null);
+  if first_rec and exists (select 1 from hrms_days where emp = p_emp) then
+    insert into hrms_roster(emp, eff_from, off, note, src) values (p_emp, date '2000-01-01', x.weekly_off, 'Weekly off when roster history started', 'initial');
+    first_rec := false;
+  end if;
+  if first_rec then
+    p_from := date '2000-01-01'; p_until := null;
+  else
+    if p_from < (date_trunc('month', td) - interval '1 month')::date then
+      raise exception 'A roster change can start at most one month back (from %)', to_char((date_trunc('month', td) - interval '1 month')::date, 'DD Mon YYYY'); end if;
+    select min(ym) into paid from hrms_payouts where emp = p_emp and ym >= to_char(p_from, 'YYYY-MM');
+    if paid is not null then
+      raise exception '%''s salary for % is already paid, so the roster for that month cannot change. Choose a date after it.',
+        x.name, to_char(to_date(paid || '-01', 'YYYY-MM-DD'), 'FMMonth YYYY'); end if;
+    cur := hrms_roster_at(p_emp, p_from);
+    if p_until is null and w is null and cur.weeks is null and cur.off is not distinct from d
+       and not exists (select 1 from hrms_roster where emp = p_emp and cancelled_at is null and eff_from > p_from) then
+      return null; end if;
+  end if;
+  if p_until is not null then back := hrms_roster_at(p_emp, p_until + 1); end if;
+  insert into hrms_roster(emp, eff_from, off, weeks, anchor, note, src, by_emp)
+  values (p_emp, p_from, d, w, case when w is not null then p_from end, left(coalesce(p_note, ''), 200), case when first_rec then 'initial' else p_src end, p_by)
+    returning id into rid;
+  if p_until is not null then
+    insert into hrms_roster(emp, eff_from, off, weeks, anchor, note, src, by_emp, at)
+    values (p_emp, p_until + 1, coalesce(back.off, x.weekly_off), back.weeks, case when back.weeks is not null then coalesce(back.anchor, back.eff_from) end,
+            'Back to the usual weekly off after the change ending ' || to_char(p_until, 'DD Mon'), 'auto', p_by, (select at from hrms_roster where id = rid));
+  end if;
+  update hrms_employees set weekly_off = hrms_off_on(p_emp, td) where id = p_emp;
+  txt := hrms_roster_txt((select r from hrms_roster r where id = rid));
+  if not first_rec and p_by is distinct from p_emp then
+    perform hrms_note(p_emp, 'Your weekly off ' || case when p_from <= td then 'is now ' else 'from ' || to_char(p_from, 'Dy DD Mon') || ' will be ' end || txt ||
+      case when p_until is not null then ' until ' || to_char(p_until, 'Dy DD Mon') || ', then ' ||
+        case when back.id is null then hrms_days_txt(x.weekly_off) else hrms_roster_txt(back) end else '' end || '. See Roster & Weekly Off.', 'roster');
+  end if;
+  return rid;
+end $$;
+
+create or replace function public.hrms_roster_apply(p_by text, p_emp text, p_from date, p_days int[], p_until date, p_note text, p_src text)
+returns bigint language sql security definer set search_path = public as $$
+  select hrms_roster_apply_w(p_by, p_emp, p_from, p_days, null, p_until, p_note, p_src) $$;
+
+-- Admin/HR: fixed (p_weeks null) or rotational (p_weeks = [[..],[..],...])
+create or replace function public.hrms_save_roster(p_token uuid, p_emp text, p_from date, p_days int[], p_weeks jsonb, p_until date, p_note text)
+returns bigint language plpgsql security definer set search_path = public as $$
+declare e public.hrms_employees := hrms_me(p_token);
+begin
+  if e.role not in ('admin','hr') then raise exception 'Only Admin or HR can change the roster'; end if;
+  return hrms_roster_apply_w(e.id, p_emp, p_from, p_days, p_weeks, p_until, p_note, 'admin');
+end $$;
+
+create or replace function public.hrms_roster_data(p_token uuid) returns json
+language plpgsql stable security definer set search_path = public as $$
+declare e public.hrms_employees := hrms_me(p_token);
+begin
+  return json_build_object(
+    'roster', (select coalesce(json_agg(json_build_object('id', r.id, 'emp', r.emp, 'from', r.eff_from, 'off', r.off, 'weeks', r.weeks, 'anchor', r.anchor,
+        'note', r.note, 'src', r.src, 'by', r.by_emp, 'at', r.at, 'cancelled', r.cancelled_at, 'cby', r.cancelled_by) order by r.emp, r.eff_from, r.id), '[]')
+        from hrms_roster r where r.emp in (select hrms_scope(e))),
+    'requests', (select coalesce(json_agg(json_build_object('id', q.id, 'emp', q.emp, 'from', q.eff_from, 'until', q.until, 'off', q.off, 'reason', q.reason,
+        'st', q.st, 'at', q.at, 'by', q.by_emp, 'decided', q.decided_at, 'reply', q.reply) order by q.at desc), '[]')
+        from hrms_roster_req q where q.emp = e.id or (e.role in ('admin','hr') and q.emp in (select hrms_scope(e)))));
+end $$;
+
+do $$ declare f text; begin
+  foreach f in array array['hrms_roster_at(text,date)','hrms_roster_apply_w(text,text,date,integer[],jsonb,date,text,text)','hrms_off_on(text,date)',
+      'hrms_roster_txt(hrms_roster)','hrms_roster_apply(text,text,date,integer[],date,text,text)'] loop
+    execute format('revoke all on function public.%s from public, anon, authenticated', f);
+  end loop;
+  foreach f in array array['hrms_save_roster(uuid,text,date,integer[],jsonb,date,text)','hrms_roster_data(uuid)'] loop
+    execute format('revoke all on function public.%s from public', f);
+    execute format('grant execute on function public.%s to anon, authenticated', f);
+  end loop;
+end $$;
