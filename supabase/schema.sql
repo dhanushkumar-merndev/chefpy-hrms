@@ -1945,3 +1945,109 @@ do $$ declare f text; begin
     execute format('grant execute on function public.%s to anon, authenticated', f);
   end loop;
 end $$;
+-- ---------- Dec 8 (3): optional notification, clearer rotation text ----------
+-- "Rotational – Week 1: Saturday, Week 2: Sunday" (consecutive equal weeks are one step: "switches every 2 weeks")
+create or replace function public.hrms_roster_txt(r public.hrms_roster) returns text
+language plpgsql stable set search_path = public as $$
+declare pats text[] := '{}'; cnts int[] := '{}'; w jsonb; t text; i int; same boolean := true; out text := '';
+begin
+  if r.weeks is null or jsonb_array_length(r.weeks) = 0 then return hrms_days_txt(r.off); end if;
+  for w in select value from jsonb_array_elements(r.weeks) loop
+    t := hrms_days_txt((select coalesce(array_agg(v::smallint), '{}') from jsonb_array_elements_text(w) v));
+    if cardinality(pats) > 0 and pats[cardinality(pats)] = t then cnts[cardinality(cnts)] := cnts[cardinality(cnts)] + 1;
+    else pats := pats || t; cnts := cnts || 1; end if;
+  end loop;
+  for i in 1 .. cardinality(pats) loop
+    out := out || case when i > 1 then ', ' else '' end || 'Week ' || i || ': ' || pats[i];
+    if cnts[i] <> cnts[1] then same := false; end if;
+  end loop;
+  return 'rotational – ' || out || case when same and cnts[1] > 1 then ' (switching every ' || cnts[1] || ' weeks)' else '' end;
+end $$;
+revoke all on function public.hrms_roster_txt(public.hrms_roster) from public, anon, authenticated;
+
+-- notifications from roster changes can be switched off for one save (Admin unticks "Notify employee")
+create or replace function public.hrms_roster_note(p_to text, p_msg text) returns void
+language plpgsql security definer set search_path = public as $$
+begin
+  if coalesce(current_setting('hrms.quiet', true), '') = '1' then return; end if;
+  perform hrms_note(p_to, p_msg, 'roster');
+end $$;
+revoke all on function public.hrms_roster_note(text, text) from public, anon, authenticated;
+
+create or replace function public.hrms_roster_apply_w(p_by text, p_emp text, p_from date, p_days int[], p_weeks jsonb, p_until date, p_note text, p_src text)
+returns bigint language plpgsql security definer set search_path = public as $$
+declare d smallint[]; rid bigint; td date := hrms_today(); first_rec boolean; x public.hrms_employees; paid text; cur public.hrms_roster; back public.hrms_roster;
+  w jsonb; wk jsonb; nw int; txt text;
+begin
+  select * into x from hrms_employees where id = p_emp and active;
+  if x.id is null then raise exception 'Employee not found'; end if;
+  if p_from is null then raise exception 'Choose the date the change starts'; end if;
+  if p_weeks is not null and jsonb_typeof(p_weeks) = 'array' and jsonb_array_length(p_weeks) > 0 then
+    nw := jsonb_array_length(p_weeks);
+    if nw < 2 or nw > 6 then raise exception 'A rotation needs 2 to 6 weeks'; end if;
+    w := '[]'::jsonb;
+    for wk in select value from jsonb_array_elements(p_weeks) loop
+      if jsonb_typeof(wk) <> 'array' then raise exception 'Unknown rotation'; end if;
+      if exists (select 1 from jsonb_array_elements_text(wk) v where v !~ '^[0-6]$') then raise exception 'Unknown day'; end if;
+      if (select count(distinct v) from jsonb_array_elements_text(wk) v) > 6 then raise exception 'Leave at least one working day each week'; end if;
+      w := w || jsonb_build_array((select coalesce(jsonb_agg(distinct v::int), '[]'::jsonb) from jsonb_array_elements_text(wk) v));
+    end loop;
+    select coalesce(array_agg(v::smallint order by v::smallint), '{}') into d from jsonb_array_elements_text(w -> 0) v;
+  else
+    w := null;
+    if exists (select 1 from unnest(coalesce(p_days, '{}')) v where v < 0 or v > 6) then raise exception 'Unknown day'; end if;
+    select coalesce(array_agg(distinct v::smallint order by v::smallint), '{}') into d from unnest(coalesce(p_days, '{}')) v;
+    if cardinality(d) > 6 then raise exception 'Leave at least one working day'; end if;
+  end if;
+  if p_until is not null and p_until < p_from then raise exception 'The end date is before the start date'; end if;
+  if p_until is not null and p_until > p_from + 366 then raise exception 'A temporary change can last at most a year'; end if;
+  first_rec := not exists (select 1 from hrms_roster where emp = p_emp and cancelled_at is null);
+  if first_rec and exists (select 1 from hrms_days where emp = p_emp) then
+    insert into hrms_roster(emp, eff_from, off, note, src) values (p_emp, date '2000-01-01', x.weekly_off, 'Weekly off when roster history started', 'initial');
+    first_rec := false;
+  end if;
+  if first_rec then
+    p_from := date '2000-01-01'; p_until := null;
+  else
+    if p_from < (date_trunc('month', td) - interval '1 month')::date then
+      raise exception 'A roster change can start at most one month back (from %)', to_char((date_trunc('month', td) - interval '1 month')::date, 'DD Mon YYYY'); end if;
+    select min(ym) into paid from hrms_payouts where emp = p_emp and ym >= to_char(p_from, 'YYYY-MM');
+    if paid is not null then
+      raise exception '%''s salary for % is already paid, so the roster for that month cannot change. Choose a date after it.',
+        x.name, to_char(to_date(paid || '-01', 'YYYY-MM-DD'), 'FMMonth YYYY'); end if;
+    cur := hrms_roster_at(p_emp, p_from);
+    if p_until is null and w is null and cur.weeks is null and cur.off is not distinct from d
+       and not exists (select 1 from hrms_roster where emp = p_emp and cancelled_at is null and eff_from > p_from) then
+      return null; end if;
+  end if;
+  if p_until is not null then back := hrms_roster_at(p_emp, p_until + 1); end if;
+  insert into hrms_roster(emp, eff_from, off, weeks, anchor, note, src, by_emp)
+  values (p_emp, p_from, d, w, case when w is not null then p_from end, left(coalesce(p_note, ''), 200), case when first_rec then 'initial' else p_src end, p_by)
+    returning id into rid;
+  if p_until is not null then
+    insert into hrms_roster(emp, eff_from, off, weeks, anchor, note, src, by_emp, at)
+    values (p_emp, p_until + 1, coalesce(back.off, x.weekly_off), back.weeks, case when back.weeks is not null then coalesce(back.anchor, back.eff_from) end,
+            'Back to the usual weekly off after the change ending ' || to_char(p_until, 'DD Mon'), 'auto', p_by, (select at from hrms_roster where id = rid));
+  end if;
+  update hrms_employees set weekly_off = hrms_off_on(p_emp, td) where id = p_emp;
+  txt := hrms_roster_txt((select r from hrms_roster r where id = rid));
+  if not first_rec and p_by is distinct from p_emp then
+    perform hrms_roster_note(p_emp, coalesce((select name from hrms_employees where id = p_by), 'Admin') || ' changed your weekly off. ' ||
+      case when p_from <= td then 'From ' || to_char(p_from, 'Dy DD Mon') || ': ' else 'From ' || to_char(p_from, 'Dy DD Mon') || ': ' end || txt ||
+      case when p_until is not null then '. Until ' || to_char(p_until, 'Dy DD Mon') || ', then back to ' ||
+        case when back.id is null then hrms_days_txt(x.weekly_off) else hrms_roster_txt(back) end else '' end || '. See Roster & Weekly Off.');
+  end if;
+  return rid;
+end $$;
+
+create or replace function public.hrms_save_roster(p_token uuid, p_emp text, p_from date, p_days int[], p_weeks jsonb, p_until date, p_note text, p_notify boolean)
+returns bigint language plpgsql security definer set search_path = public as $$
+declare e public.hrms_employees := hrms_me(p_token);
+begin
+  if e.role not in ('admin','hr') then raise exception 'Only Admin or HR can change the roster'; end if;
+  perform set_config('hrms.quiet', case when coalesce(p_notify, true) then '0' else '1' end, true);
+  return hrms_roster_apply_w(e.id, p_emp, p_from, p_days, p_weeks, p_until, p_note, 'admin');
+end $$;
+revoke all on function public.hrms_save_roster(uuid,text,date,integer[],jsonb,date,text,boolean) from public;
+grant execute on function public.hrms_save_roster(uuid,text,date,integer[],jsonb,date,text,boolean) to anon, authenticated;
+revoke all on function public.hrms_roster_apply_w(text,text,date,integer[],jsonb,date,text,text) from public, anon, authenticated;
