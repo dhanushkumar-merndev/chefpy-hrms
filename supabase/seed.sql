@@ -17,3 +17,8 @@ on conflict (id) do nothing;
 insert into public.hrms_targets(emp,calls,talk,conv,rev) values
  ('E04',900,2400,24,450000),('E05',900,2400,22,400000),('E06',1000,2700,30,550000),('E07',850,2200,20,350000),('E08',900,2400,24,420000)
 on conflict (emp) do nothing;
+
+-- starting roster: each person's weekly off applies from the beginning
+insert into public.hrms_roster(emp, eff_from, off, note, src)
+select x.id, date '2000-01-01', x.weekly_off, 'Weekly off when roster history started', 'initial'
+  from public.hrms_employees x where not exists (select 1 from public.hrms_roster r where r.emp = x.id);
