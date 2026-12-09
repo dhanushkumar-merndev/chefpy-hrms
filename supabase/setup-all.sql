@@ -2051,6 +2051,276 @@ end $$;
 revoke all on function public.hrms_save_roster(uuid,text,date,integer[],jsonb,date,text,boolean) from public;
 grant execute on function public.hrms_save_roster(uuid,text,date,integer[],jsonb,date,text,boolean) to anon, authenticated;
 revoke all on function public.hrms_roster_apply_w(text,text,date,integer[],jsonb,date,text,text) from public, anon, authenticated;
+-- ---------- Dec 9: Admin past-date corrections (attendance on a date, or the roster of a date) ----------
+-- One row per corrected date. Check-in/out records in hrms_days are never changed: a correction is an overlay.
+create table if not exists public.hrms_fixes (
+  id bigserial primary key,
+  emp text not null references public.hrms_employees(id) on delete cascade,
+  day date not null,
+  kind text not null check (kind in ('worked_off','present','half','absent','roster_off','roster_work')),
+  sched text not null,                         -- what the roster said for that date when corrected: 'off' or 'work'
+  orig jsonb,                                  -- recorded check-in/out for that date when corrected (null = none)
+  portion numeric not null default 1,          -- worked on weekly off: 1 full day, 0.5 half day
+  comp text not null default 'none' check (comp in ('none','comp_off','overtime')),
+  mult numeric not null default 1,             -- overtime: multiple of one day's pay
+  in_t time, out_t time,                       -- optional actual times given by Admin
+  pay_ym text,                                 -- salary month that carries the overtime
+  reason text not null,
+  by_emp text not null,
+  at timestamptz not null default now(),
+  rev_at timestamptz, rev_by text, rev_reason text);
+create index if not exists hrms_fixes_emp_day on public.hrms_fixes(emp, day);
+alter table public.hrms_fixes enable row level security;
+revoke all on public.hrms_fixes from anon, authenticated;
+
+-- historical roster corrections are marked on the roster record itself
+alter table public.hrms_roster add column if not exists corr boolean not null default false;
+
+-- comp off can be taken as leave
+alter table public.hrms_leaves drop constraint if exists hrms_leaves_type_check;
+alter table public.hrms_leaves add constraint hrms_leaves_type_check2 check (type in ('Casual','Sick','Earned','Comp off'));
+
+-- a date-level roster correction wins over the roster pattern
+create or replace function public.hrms_is_off(p_emp text, p_day date) returns boolean
+language sql stable security definer set search_path = public as $$
+  select coalesce(
+    (select f.kind = 'roster_off' from hrms_fixes f where f.emp = p_emp and f.day = p_day and f.kind in ('roster_off','roster_work') and f.rev_at is null order by f.id desc limit 1),
+    extract(dow from p_day)::smallint = any (hrms_off_on(p_emp, p_day))) $$;
+
+-- comp off days earned (active corrections) minus comp off leave taken or requested
+create or replace function public.hrms_comp_left(p_emp text) returns numeric
+language sql stable security definer set search_path = public as $$
+  select coalesce((select sum(portion) from hrms_fixes where emp = p_emp and comp = 'comp_off' and rev_at is null), 0)
+       - coalesce((select sum(hrms_emp_workdays(emp, from_d, to_d)) from hrms_leaves where emp = p_emp and type = 'Comp off' and st in ('approved','pending')), 0) $$;
+
+-- for the correction screen: each date of a range with the original schedule, recorded attendance, leave and corrections
+create or replace function public.hrms_fix_context(p_token uuid, p_emp text, p_from date, p_to date) returns json
+language plpgsql stable security definer set search_path = public as $$
+declare e public.hrms_employees := hrms_me(p_token);
+begin
+  if e.role not in ('admin','hr') then raise exception 'Only Admin or HR can see this'; end if;
+  if p_to - p_from > 62 then raise exception 'Choose at most two months'; end if;
+  return json_build_object('comp_left', hrms_comp_left(p_emp), 'days', (select coalesce(json_agg(json_build_object(
+      'day', g::date,
+      'sched', case when extract(dow from g)::smallint = any (hrms_off_on(p_emp, g::date)) then 'off' else 'work' end,
+      'is_off', hrms_is_off(p_emp, g::date),
+      'in', d.in_at, 'out', d.out_at, 'auto_out', d.auto_out,
+      'leave', (select l.type from hrms_leaves l where l.emp = p_emp and l.st = 'approved' and g::date between l.from_d and l.to_d limit 1),
+      'paid', exists (select 1 from hrms_payouts p where p.emp = p_emp and p.ym = to_char(g, 'YYYY-MM')),
+      'fixes', (select coalesce(json_agg(json_build_object('id', f.id, 'kind', f.kind, 'comp', f.comp, 'portion', f.portion) order by f.id), '[]')
+                  from hrms_fixes f where f.emp = p_emp and f.day = g::date and f.rev_at is null)) order by g), '[]')
+    from generate_series(p_from, p_to, interval '1 day') g
+    left join hrms_days d on d.emp = p_emp and d.day = g::date));
+end $$;
+
+create or replace function public.hrms_num(n numeric) returns text
+language sql immutable as $$ select case when n = trunc(n) then trunc(n)::bigint::text else to_char(n, 'FM999990.0') end $$;
+
+-- Admin only: correct one or more past dates
+create or replace function public.hrms_save_fix(p_token uuid, p_emp text, p_days date[], p_kind text, p_portion numeric, p_comp text,
+                                                p_in time, p_out time, p_reason text) returns json
+language plpgsql security definer set search_path = public as $$
+declare e public.hrms_employees := hrms_admin(p_token); x public.hrms_employees; td date := hrms_today(); dd date; sched text; offnow boolean;
+  o jsonb; v_ym text; n int := 0; fid bigint; ids bigint[] := '{}'; is_roster boolean; lv text; comp_days numeric := 0; ot_days numeric := 0;
+  list text := ''; pays text[] := '{}';
+begin
+  select * into x from hrms_employees where id = p_emp and active;
+  if x.id is null then raise exception 'Employee not found'; end if;
+  if p_kind not in ('worked_off','present','half','absent','roster_off','roster_work') then raise exception 'Unknown correction'; end if;
+  if coalesce(trim(p_reason), '') = '' then raise exception 'Please enter the reason for the correction'; end if;
+  if p_days is null or cardinality(p_days) = 0 then raise exception 'Choose at least one date'; end if;
+  if cardinality(p_days) > 62 then raise exception 'Correct at most 62 dates at a time'; end if;
+  is_roster := p_kind in ('roster_off','roster_work');
+  if p_kind <> 'worked_off' then p_comp := 'none'; p_portion := 1; end if;
+  if p_kind = 'worked_off' then
+    if p_portion not in (0.5, 1) then raise exception 'Choose full day or half day'; end if;
+    if coalesce(p_comp, 'none') not in ('none','comp_off','overtime') then raise exception 'Unknown compensation'; end if;
+  end if;
+  if (p_in is null) <> (p_out is null) then raise exception 'Give both the start and end time, or neither'; end if;
+  if p_in is not null and p_out <= p_in then raise exception 'The end time is before the start time'; end if;
+  for dd in select distinct v from unnest(p_days) v order by v loop
+    if dd >= td then raise exception '% is not a past date', to_char(dd, 'DD Mon YYYY'); end if;
+    if x.joined is not null and dd < x.joined then raise exception '% is before % joined', to_char(dd, 'DD Mon YYYY'), x.name; end if;
+    sched := case when extract(dow from dd)::smallint = any (hrms_off_on(p_emp, dd)) then 'off' else 'work' end;
+    offnow := hrms_is_off(p_emp, dd);
+    select l.type into lv from hrms_leaves l where l.emp = p_emp and l.st = 'approved' and dd between l.from_d and l.to_d limit 1;
+    if p_kind = 'worked_off' and not offnow then raise exception '% was a working day for %, not a weekly off. Use Present instead.', to_char(dd, 'Dy DD Mon'), x.name; end if;
+    if p_kind in ('present','half','absent') and offnow then raise exception '% was a weekly off for %. Use Worked on weekly off, or correct the roster first.', to_char(dd, 'Dy DD Mon'), x.name; end if;
+    if p_kind in ('present','half','absent') and lv is not null then raise exception '% has approved % leave on %. Change the leave first.', x.name, lower(lv), to_char(dd, 'Dy DD Mon'); end if;
+    if p_kind = 'roster_off' and offnow then raise exception '% is already a weekly off for %', to_char(dd, 'Dy DD Mon'), x.name; end if;
+    if p_kind = 'roster_work' and not offnow then raise exception '% is already a working day for %', to_char(dd, 'Dy DD Mon'), x.name; end if;
+    if is_roster and exists (select 1 from hrms_fixes where emp = p_emp and day = dd and rev_at is null and kind not in ('roster_off','roster_work')) then
+      raise exception '% already has an attendance correction. Undo it first, then correct the roster.', to_char(dd, 'Dy DD Mon'); end if;
+    select to_jsonb(t) into o from (select in_at, out_at, auto_out from hrms_days where emp = p_emp and day = dd) t;
+    v_ym := null;
+    if p_comp = 'overtime' then
+      -- paid month: the overtime goes into the next salary that is not paid yet
+      v_ym := to_char(dd, 'YYYY-MM');
+      while exists (select 1 from hrms_payouts p where p.emp = p_emp and p.ym = v_ym) loop
+        v_ym := to_char(to_date(v_ym || '-01', 'YYYY-MM-DD') + interval '1 month', 'YYYY-MM');
+      end loop;
+      pays := pays || v_ym;
+    end if;
+    -- an earlier correction of the same kind for that date is replaced (and kept, marked replaced)
+    update hrms_fixes set rev_at = now(), rev_by = e.id, rev_reason = 'Replaced by a newer correction'
+     where emp = p_emp and day = dd and rev_at is null and (kind in ('roster_off','roster_work')) = is_roster;
+    insert into hrms_fixes(emp, day, kind, sched, orig, portion, comp, mult, in_t, out_t, pay_ym, reason, by_emp)
+    values (p_emp, dd, p_kind, sched, o, coalesce(p_portion, 1), coalesce(p_comp, 'none'), 1, p_in, p_out, v_ym, left(trim(p_reason), 300), e.id)
+    returning id into fid;
+    ids := ids || fid; n := n + 1;
+    if p_comp = 'comp_off' then comp_days := comp_days + p_portion; end if;
+    if p_comp = 'overtime' then ot_days := ot_days + p_portion; end if;
+    list := list || case when list = '' then '' else ', ' end || to_char(dd, 'Dy DD Mon');
+  end loop;
+  perform hrms_note(p_emp, e.name || ' corrected ' || case when n = 1 then 'your record for ' else n || ' dates: ' end || list || ': ' ||
+    case p_kind when 'worked_off' then 'worked on weekly off' || case when p_portion = 0.5 then ' (half day)' else '' end
+      when 'present' then 'present' when 'half' then 'half day' when 'absent' then 'absent'
+      when 'roster_off' then 'weekly off (roster corrected)' else 'working day (roster corrected)' end ||
+    case when comp_days > 0 then '. You get ' || hrms_num(comp_days) || ' comp off day' || case when comp_days <> 1 then 's' else '' end || ' to use as leave'
+         when ot_days > 0 then '. Overtime of ' || hrms_num(ot_days) || ' day''s pay is added to your ' ||
+           (select string_agg(distinct to_char(to_date(v || '-01', 'YYYY-MM-DD'), 'FMMonth YYYY'), ', ') from unnest(pays) v) || ' salary' else '' end ||
+    '. Reason: ' || left(trim(p_reason), 120), 'roster');
+  return json_build_object('saved', n, 'ids', ids);
+end $$;
+
+-- Admin only: undo a correction; it stays in the log, marked undone
+create or replace function public.hrms_reverse_fix(p_token uuid, p_id bigint, p_reason text) returns void
+language plpgsql security definer set search_path = public as $$
+declare e public.hrms_employees := hrms_admin(p_token); f public.hrms_fixes;
+begin
+  select * into f from hrms_fixes where id = p_id and rev_at is null;
+  if f.id is null then raise exception 'Correction not found or already undone'; end if;
+  if coalesce(trim(p_reason), '') = '' then raise exception 'Please enter the reason'; end if;
+  if f.comp = 'overtime' and exists (select 1 from hrms_payouts where emp = f.emp and ym = f.pay_ym) then
+    raise exception 'This overtime was already paid in the % salary. Add a deduction in Payroll instead.', to_char(to_date(f.pay_ym || '-01', 'YYYY-MM-DD'), 'FMMonth YYYY'); end if;
+  if f.comp = 'comp_off' and hrms_comp_left(f.emp) < f.portion then
+    raise exception 'The comp off from this date has already been used as leave. Cancel that leave first.'; end if;
+  if f.kind in ('roster_off','roster_work') and exists (select 1 from hrms_fixes where emp = f.emp and day = f.day and rev_at is null and kind not in ('roster_off','roster_work')) then
+    raise exception 'Undo the attendance correction for that date first'; end if;
+  update hrms_fixes set rev_at = now(), rev_by = e.id, rev_reason = left(trim(p_reason), 200) where id = p_id;
+  perform hrms_note(f.emp, e.name || ' undid the correction for ' || to_char(f.day, 'Dy DD Mon') || '. Reason: ' || left(trim(p_reason), 120), 'roster');
+end $$;
+
+-- Admin only: correct a wrongly assigned roster from a past date (any month, even paid). The original records stay.
+create or replace function public.hrms_correct_roster(p_token uuid, p_emp text, p_from date, p_days int[], p_weeks jsonb, p_until date, p_reason text)
+returns bigint language plpgsql security definer set search_path = public as $$
+declare e public.hrms_employees := hrms_admin(p_token); x public.hrms_employees; d smallint[]; w jsonb; wk jsonb; nw int; rid bigint; back public.hrms_roster; td date := hrms_today();
+begin
+  select * into x from hrms_employees where id = p_emp and active;
+  if x.id is null then raise exception 'Employee not found'; end if;
+  if coalesce(trim(p_reason), '') = '' then raise exception 'Please enter the reason for the correction'; end if;
+  if p_from is null or p_from >= td then raise exception 'A roster correction starts on a past date. For today or later, use Edit Employee Roster.'; end if;
+  if x.joined is not null and p_from < x.joined then p_from := x.joined; end if;
+  if p_until is not null and p_until < p_from then raise exception 'The end date is before the start date'; end if;
+  if p_weeks is not null and jsonb_typeof(p_weeks) = 'array' and jsonb_array_length(p_weeks) > 0 then
+    nw := jsonb_array_length(p_weeks);
+    if nw < 2 or nw > 6 then raise exception 'A rotation needs 2 to 6 weeks'; end if;
+    w := '[]'::jsonb;
+    for wk in select value from jsonb_array_elements(p_weeks) loop
+      if jsonb_typeof(wk) <> 'array' or exists (select 1 from jsonb_array_elements_text(wk) v where v !~ '^[0-6]$') then raise exception 'Unknown day'; end if;
+      w := w || jsonb_build_array((select coalesce(jsonb_agg(distinct v::int), '[]'::jsonb) from jsonb_array_elements_text(wk) v));
+    end loop;
+    select coalesce(array_agg(v::smallint order by v::smallint), '{}') into d from jsonb_array_elements_text(w -> 0) v;
+  else
+    if exists (select 1 from unnest(coalesce(p_days, '{}')) v where v < 0 or v > 6) then raise exception 'Unknown day'; end if;
+    select coalesce(array_agg(distinct v::smallint order by v::smallint), '{}') into d from unnest(coalesce(p_days, '{}')) v;
+    if cardinality(d) > 6 then raise exception 'Leave at least one working day'; end if;
+  end if;
+  if not exists (select 1 from hrms_roster where emp = p_emp and cancelled_at is null) then
+    insert into hrms_roster(emp, eff_from, off, note, src) values (p_emp, date '2000-01-01', x.weekly_off, 'Weekly off when roster history started', 'initial');
+  end if;
+  if p_until is not null then back := hrms_roster_at(p_emp, p_until + 1); end if;
+  insert into hrms_roster(emp, eff_from, off, weeks, anchor, note, src, by_emp, corr)
+  values (p_emp, p_from, d, w, case when w is not null then p_from end, 'Correction: ' || left(trim(p_reason), 190), 'admin', e.id, true) returning id into rid;
+  if p_until is not null then
+    -- records that started inside the corrected period are overridden too (they stay in history)
+    insert into hrms_roster(emp, eff_from, off, weeks, anchor, note, src, by_emp, at, corr)
+    select p_emp, q.f, d, w, case when w is not null then p_from end, 'Correction: ' || left(trim(p_reason), 190), 'admin', e.id, (select at from hrms_roster where id = rid), true
+      from (select distinct eff_from f from hrms_roster where emp = p_emp and cancelled_at is null and eff_from > p_from and eff_from <= p_until and id <> rid) q;
+    insert into hrms_roster(emp, eff_from, off, weeks, anchor, note, src, by_emp, at, corr)
+    values (p_emp, p_until + 1, coalesce(back.off, x.weekly_off), back.weeks, case when back.weeks is not null then coalesce(back.anchor, back.eff_from) end,
+            'Back to the earlier weekly off after the correction ending ' || to_char(p_until, 'DD Mon'), 'auto', e.id, (select at from hrms_roster where id = rid), true);
+  end if;
+  update hrms_employees set weekly_off = hrms_off_on(p_emp, td) where id = p_emp;
+  perform hrms_note(p_emp, e.name || ' corrected your past roster: from ' || to_char(p_from, 'Dy DD Mon YYYY') ||
+    case when p_until is not null then ' to ' || to_char(p_until, 'Dy DD Mon YYYY') else '' end || ' your weekly off was ' ||
+    hrms_roster_txt((select r from hrms_roster r where id = rid)) || '. Reason: ' || left(trim(p_reason), 120), 'roster');
+  return rid;
+end $$;
+
+-- roster data now also carries corrections and the comp off balance
+create or replace function public.hrms_roster_data(p_token uuid) returns json
+language plpgsql stable security definer set search_path = public as $$
+declare e public.hrms_employees := hrms_me(p_token);
+begin
+  return json_build_object(
+    'roster', (select coalesce(json_agg(json_build_object('id', r.id, 'emp', r.emp, 'from', r.eff_from, 'off', r.off, 'weeks', r.weeks, 'anchor', r.anchor,
+        'note', r.note, 'src', r.src, 'by', r.by_emp, 'at', r.at, 'cancelled', r.cancelled_at, 'cby', r.cancelled_by, 'corr', r.corr) order by r.emp, r.eff_from, r.id), '[]')
+        from hrms_roster r where r.emp in (select hrms_scope(e))),
+    'requests', (select coalesce(json_agg(json_build_object('id', q.id, 'emp', q.emp, 'from', q.eff_from, 'until', q.until, 'off', q.off, 'reason', q.reason,
+        'st', q.st, 'at', q.at, 'by', q.by_emp, 'decided', q.decided_at, 'reply', q.reply) order by q.at desc), '[]')
+        from hrms_roster_req q where q.emp = e.id or (e.role in ('admin','hr') and q.emp in (select hrms_scope(e)))),
+    'fixes', (select coalesce(json_agg(json_build_object('id', f.id, 'emp', f.emp, 'day', f.day, 'kind', f.kind, 'sched', f.sched, 'orig', f.orig,
+        'portion', f.portion, 'comp', f.comp, 'mult', f.mult, 'in', f.in_t, 'out', f.out_t, 'pay_ym', f.pay_ym, 'reason', f.reason, 'by', f.by_emp, 'at', f.at,
+        'rev_at', f.rev_at, 'rev_by', f.rev_by, 'rev_reason', f.rev_reason) order by f.at desc, f.id desc), '[]')
+        from hrms_fixes f where f.emp = e.id or (e.role in ('admin','hr','manager') and f.emp in (select hrms_scope(e)))),
+    'comp', (select coalesce(json_object_agg(x.id, hrms_comp_left(x.id)), '{}') from hrms_employees x
+        where x.active and (x.id = e.id or (e.role in ('admin','hr','manager') and x.id in (select hrms_scope(e))))));
+end $$;
+
+-- leave: comp off uses the earned balance instead of a yearly quota
+create or replace function public.hrms_apply_leave(p_token uuid, p_type text, p_from date, p_to date, p_reason text) returns void
+language plpgsql security definer set search_path = public as $$
+declare e public.hrms_employees := hrms_me(p_token); n int; quota int; used int;
+begin
+  if p_to < p_from then raise exception 'End date is before start date'; end if;
+  if p_from < hrms_today() then raise exception 'Leave cannot start in the past'; end if;
+  n := hrms_emp_workdays(e.id, p_from, p_to);
+  if n = 0 then raise exception 'Those dates are all your weekly off'; end if;
+  if p_type = 'Comp off' then
+    if hrms_comp_left(e.id) < n then raise exception 'Not enough comp off: you have % day(s) left', hrms_num(greatest(hrms_comp_left(e.id), 0)); end if;
+  else
+    quota := case p_type when 'Casual' then 8 when 'Sick' then 6 when 'Earned' then 12 end;
+    if quota is null then raise exception 'Unknown leave type'; end if;
+    select coalesce(sum(hrms_emp_workdays(e.id, from_d, to_d)), 0) into used from hrms_leaves
+     where emp = e.id and type = p_type and st in ('approved','pending') and extract(year from from_d) = extract(year from p_from);
+    if used + n > quota then raise exception 'Not enough % leave left', lower(p_type); end if;
+  end if;
+  insert into hrms_leaves(emp, type, from_d, to_d, reason, st, by_emp)
+  values (e.id, p_type, p_from, p_to, left(coalesce(p_reason, ''), 200),
+          case when e.role = 'admin' then 'approved' else 'pending' end, case when e.role = 'admin' then e.id end);
+  if e.role <> 'admin' then
+    perform hrms_note(x.id, e.name || ' applied for ' || n || ' day' || case when n > 1 then 's' else '' end || ' of ' || lower(p_type) ||
+                      ' leave (' || to_char(p_from, 'Dy DD Mon') || ').', 'leaves')
+      from hrms_employees x where x.active and x.id <> e.id and (x.role = 'hr' or (x.id = e.mgr and x.role in ('manager','admin')));
+  end if;
+end $$;
+
+create or replace function public.hrms_update_leave(p_token uuid, p_id bigint, p_type text, p_from date, p_to date, p_reason text, p_st text) returns void
+language plpgsql security definer set search_path = public as $$
+declare e public.hrms_employees := hrms_admin(p_token); l public.hrms_leaves;
+begin
+  select * into l from hrms_leaves where id = p_id;
+  if l.id is null then raise exception 'Leave request not found'; end if;
+  if p_type not in ('Casual','Sick','Earned','Comp off') then raise exception 'Unknown leave type'; end if;
+  if p_st not in ('pending','approved','rejected') then raise exception 'Unknown status'; end if;
+  if p_to < p_from then raise exception 'End date is before start date'; end if;
+  update hrms_leaves set type = p_type, from_d = p_from, to_d = p_to, reason = left(coalesce(p_reason, ''), 200), st = p_st,
+         by_emp = case when p_st = 'pending' then null else e.id end where id = p_id;
+  if l.emp <> e.id then perform hrms_note(l.emp, e.name || ' updated your ' || lower(p_type) || ' leave (' || to_char(p_from, 'Dy DD Mon') || '): ' || p_st || '.', 'leaves'); end if;
+end $$;
+
+do $$ declare f text; begin
+  foreach f in array array['hrms_comp_left(text)','hrms_num(numeric)'] loop
+    execute format('revoke all on function public.%s from public, anon, authenticated', f);
+  end loop;
+  foreach f in array array['hrms_fix_context(uuid,text,date,date)','hrms_save_fix(uuid,text,date[],text,numeric,text,time,time,text)',
+      'hrms_reverse_fix(uuid,bigint,text)','hrms_correct_roster(uuid,text,date,integer[],jsonb,date,text)','hrms_roster_data(uuid)',
+      'hrms_apply_leave(uuid,text,date,date,text)','hrms_update_leave(uuid,bigint,text,date,date,text,text)'] loop
+    execute format('revoke all on function public.%s from public', f);
+    execute format('grant execute on function public.%s to anon, authenticated', f);
+  end loop;
+end $$;
 -- Starting data: settings + the Chefpy team (sample people; replace with real staff in the Team screen)
 insert into public.hrms_settings(id) values (1) on conflict (id) do nothing;
 insert into public.hrms_employees(id,name,role,dept,title,salary,mgr,phone,bank,pw_hash) values
