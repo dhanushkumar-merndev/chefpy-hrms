@@ -3341,6 +3341,283 @@ begin
   if l.id is not null and l.emp <> e.id then
     perform hrms_note(l.emp, e.name || ' cancelled your ' || lower(l.type) || ' leave for ' || to_char(l.from_d, 'Dy DD Mon') || '.', 'leaves'); end if;
 end $$;
+-- ---------- Dec 10 (b): future-date override (one-day change) — separate from past-date correction ----------
+create table if not exists public.hrms_day_override (
+  id bigserial primary key,
+  emp text not null references public.hrms_employees(id) on delete cascade,
+  day date not null,
+  set_to text not null check (set_to in ('off','work','leave_full','H1','H2')),
+  ltype text,                         -- leave type for leave overrides
+  orig text not null,                 -- status before the override (from the roster and leave records)
+  leave_id bigint,                    -- the approved leave record a leave override created
+  reason text not null,
+  st text not null default 'active' check (st in ('active','cancelled','replaced')),
+  by_emp text not null, at timestamptz not null default now(),
+  end_by text, end_at timestamptz, end_reason text, replaced_by bigint,
+  req_id bigint);                     -- the employee request it came from, if any
+create unique index if not exists hrms_day_override_one on public.hrms_day_override(emp, day) where st = 'active';
+alter table public.hrms_day_override enable row level security;
+revoke all on public.hrms_day_override from anon, authenticated;
+
+-- the regular roster for a date (past corrections + weekly off pattern), without one-day overrides
+create or replace function public.hrms_is_off_base(p_emp text, p_day date) returns boolean
+language sql stable security definer set search_path = public as $$
+  select coalesce(
+    (select f.kind = 'roster_off' from hrms_fixes f where f.emp = p_emp and f.day = p_day and f.kind in ('roster_off','roster_work') and f.rev_at is null order by f.id desc limit 1),
+    extract(dow from p_day)::smallint = any (hrms_off_on(p_emp, p_day))) $$;
+
+-- weekly off on a date: past-date corrections first, then a one-day override, then the regular pattern
+create or replace function public.hrms_is_off(p_emp text, p_day date) returns boolean
+language sql stable security definer set search_path = public as $$
+  select coalesce(
+    (select f.kind = 'roster_off' from hrms_fixes f where f.emp = p_emp and f.day = p_day and f.kind in ('roster_off','roster_work') and f.rev_at is null order by f.id desc limit 1),
+    (select o.set_to = 'off' from hrms_day_override o where o.emp = p_emp and o.day = p_day and o.st = 'active'),
+    extract(dow from p_day)::smallint = any (hrms_off_on(p_emp, p_day))) $$;
+
+create or replace function public.hrms_ovr_word(p text, t text) returns text language sql immutable as $$
+  select case p when 'off' then 'Weekly off' when 'work' then 'Working day' when 'leave_full' then 'Full-day ' || lower(coalesce(t, '')) || ' leave'
+              when 'H1' then 'First-half ' || lower(coalesce(t, '')) || ' leave (H1)' when 'H2' then 'Second-half ' || lower(coalesce(t, '')) || ' leave (H2)' else p end $$;
+
+-- internal: end an active override (cancel or replace); its leave record is kept as cancelled
+create or replace function public.hrms_ovr_end(p_by text, o public.hrms_day_override, p_st text, p_reason text) returns void
+language plpgsql security definer set search_path = public as $$
+begin
+  update hrms_day_override set st = p_st, end_by = p_by, end_at = now(), end_reason = left(coalesce(p_reason, ''), 300) where id = o.id;
+  if o.leave_id is not null then
+    update hrms_leaves set st = 'cancelled', corr_by = p_by, corr_at = now(), corr_reason = 'One-day override ' || case p_st when 'replaced' then 'changed' else 'cancelled' end || ': ' || coalesce(p_reason, '')
+     where id = o.leave_id and st in ('approved','pending');
+  end if;
+end $$;
+
+-- internal: put a one-day override in place (used by Admin directly and by approving an employee's one-day request)
+create or replace function public.hrms_ovr_put(e public.hrms_employees, p_emp text, p_day date, p_set text, p_type text, p_reason text, p_req bigint) returns bigint
+language plpgsql security definer set search_path = public as $$
+declare x public.hrms_employees; cur public.hrms_day_override; base_off boolean; orig text; lid bigint; oid bigint; lv record; h text;
+begin
+  select * into x from hrms_employees where id = p_emp;
+  if x.id is null then raise exception 'Employee not found'; end if;
+  if p_set not in ('off','work','leave_full','H1','H2') then raise exception 'Choose what the date becomes'; end if;
+  if p_day is null or p_day < hrms_today() then raise exception 'One-day overrides are for today or future dates. For earlier dates use Past-date correction.'; end if;
+  if x.joined is not null and p_day < x.joined then raise exception '% is before % joined', to_char(p_day, 'Dy DD Mon YYYY'), x.name; end if;
+  if x.exit_date is not null and p_day > x.exit_date then raise exception '% is after % leaves (%)', to_char(p_day, 'Dy DD Mon YYYY'), x.name, to_char(x.exit_date, 'DD Mon YYYY'); end if;
+  if coalesce(trim(p_reason), '') = '' then raise exception 'Please enter the reason'; end if;
+  if exists (select 1 from hrms_payroll where emp = p_emp and ym = to_char(p_day, 'YYYY-MM') and st = 'approved') then
+    raise exception 'The % payroll is approved and locked', hrms_ym_label(to_char(p_day, 'YYYY-MM')); end if;
+  if exists (select 1 from hrms_payouts where emp = p_emp and ym = to_char(p_day, 'YYYY-MM')) then
+    raise exception '%''s salary for % is already paid, so that month''s roster cannot change', x.name, hrms_ym_label(to_char(p_day, 'YYYY-MM')); end if;
+  select * into cur from hrms_day_override where emp = p_emp and day = p_day and st = 'active' for update;
+  base_off := hrms_is_off_base(p_emp, p_day);
+  -- what the date was before any override: weekly off / working day, plus leave already on it
+  select string_agg(case when l.half is null then 'full-day ' else l.half || ' ' end || lower(l.type) || ' leave (' || l.st || ')', ', ') into h
+    from hrms_leaves l where l.emp = p_emp and l.st in ('approved','pending') and l.from_d <= p_day and l.to_d >= p_day and (cur.leave_id is null or l.id <> cur.leave_id);
+  orig := case when base_off then 'Weekly off' else 'Working day' end || coalesce(' with ' || h, '');
+  if p_set = 'off' and h is not null then raise exception '% already has %. Cancel or correct that leave first.', to_char(p_day, 'Dy DD Mon'), h; end if;
+  if p_set in ('leave_full','H1','H2') then
+    if p_type is null or not exists (select 1 from hrms_leave_types where name = p_type and active) then raise exception 'Choose the leave type'; end if;
+    if p_set in ('H1','H2') and not (select half from hrms_leave_types where name = p_type) then raise exception '% cannot be taken as a half day', p_type; end if;
+    if h is not null then raise exception '% already has %. Cancel or correct that leave first.', to_char(p_day, 'Dy DD Mon'), h; end if;
+    if base_off then raise exception '% is a weekly off. Make it a working day instead, or choose a working date.', to_char(p_day, 'Dy DD Mon'); end if;
+  end if;
+  if p_set = 'off' and base_off and cur.id is null then raise exception '% is already a weekly off', to_char(p_day, 'Dy DD Mon'); end if;
+  if p_set = 'work' and not base_off and cur.id is null then raise exception '% is already a working day', to_char(p_day, 'Dy DD Mon'); end if;
+  if cur.id is not null and cur.set_to = p_set and coalesce(cur.ltype, '') = coalesce(p_type, '') then raise exception 'This override is already in place'; end if;
+  if cur.id is not null then perform hrms_ovr_end(e.id, cur, 'replaced', p_reason); end if;
+  if p_set in ('leave_full','H1','H2') then
+    insert into hrms_leaves(emp, type, from_d, to_d, half, reason, st, by_emp, src, corr_reason, corr_by, corr_at, dec_at)
+    values (p_emp, p_type, p_day, p_day, case when p_set = 'leave_full' then null else p_set end, left(trim(p_reason), 200), 'approved', e.id,
+            'override', 'One-day override by ' || e.name, e.id, now(), now()) returning id into lid;
+  end if;
+  insert into hrms_day_override(emp, day, set_to, ltype, orig, leave_id, reason, by_emp, req_id)
+  values (p_emp, p_day, p_set, case when p_set in ('leave_full','H1','H2') then p_type end, orig, lid, left(trim(p_reason), 300), e.id, p_req) returning id into oid;
+  if cur.id is not null then update hrms_day_override set replaced_by = oid where id = cur.id; end if;
+  if p_emp <> e.id then
+    perform hrms_note(p_emp, e.name || ' changed ' || to_char(p_day, 'Dy DD Mon') || ' to ' || hrms_ovr_word(p_set, p_type) ||
+      ' (that date only; your regular weekly off is unchanged). Reason: ' || left(trim(p_reason), 120), 'roster');
+  end if;
+  return oid;
+end $$;
+
+create or replace function public.hrms_set_override(p_token uuid, p_emp text, p_day date, p_set text, p_type text, p_reason text) returns bigint
+language plpgsql security definer set search_path = public as $$
+declare e public.hrms_employees := hrms_admin(p_token);
+begin
+  return hrms_ovr_put(e, p_emp, p_day, p_set, nullif(p_type, ''), p_reason, null);
+end $$;
+
+create or replace function public.hrms_cancel_override(p_token uuid, p_id bigint, p_reason text) returns void
+language plpgsql security definer set search_path = public as $$
+declare e public.hrms_employees := hrms_admin(p_token); o public.hrms_day_override;
+begin
+  if coalesce(trim(p_reason), '') = '' then raise exception 'Please enter the reason for cancelling'; end if;
+  select * into o from hrms_day_override where id = p_id and st = 'active' for update;
+  if o.id is null then raise exception 'Override not found or already ended'; end if;
+  if o.day < hrms_today() then raise exception 'This date has passed. Use Past-date correction to change what happened.'; end if;
+  if exists (select 1 from hrms_payroll where emp = o.emp and ym = to_char(o.day, 'YYYY-MM') and st = 'approved') then
+    raise exception 'The % payroll is approved and locked', hrms_ym_label(to_char(o.day, 'YYYY-MM')); end if;
+  if exists (select 1 from hrms_payouts where emp = o.emp and ym = to_char(o.day, 'YYYY-MM')) then
+    raise exception 'The salary for % is already paid, so that month''s roster cannot change', hrms_ym_label(to_char(o.day, 'YYYY-MM')); end if;
+  perform hrms_ovr_end(e.id, o, 'cancelled', p_reason);
+  if o.emp <> e.id then perform hrms_note(o.emp, e.name || ' cancelled the change for ' || to_char(o.day, 'Dy DD Mon') || '; your regular roster applies. Reason: ' || left(trim(p_reason), 120), 'roster'); end if;
+end $$;
+
+-- employees: ask for one date off (a one-day override once approved)
+create or replace function public.hrms_request_oneday(p_token uuid, p_day date, p_reason text) returns void
+language plpgsql security definer set search_path = public as $$
+declare e public.hrms_employees := hrms_me(p_token);
+begin
+  if p_day is null or p_day < hrms_today() then raise exception 'Choose today or a later date'; end if;
+  if coalesce(trim(p_reason), '') = '' then raise exception 'Please give a reason'; end if;
+  if hrms_is_off(e.id, p_day) then raise exception '% is already your weekly off', to_char(p_day, 'Dy DD Mon YYYY'); end if;
+  if exists (select 1 from hrms_roster_req where emp = e.id and st in ('pending','clarify')) then raise exception 'You already have a request waiting. Withdraw it first to send a new one.'; end if;
+  insert into hrms_roster_req(emp, eff_from, until, off, reason, kind, swap_new) values (e.id, p_day, p_day, '{}', left(trim(p_reason), 200), 'oneday', p_day);
+  perform hrms_note(x.id, e.name || ' (' || e.id || ') asked for ' || to_char(p_day, 'Day DD Mon YYYY') || ' off (that date only). Approve or reject it in Roster.', 'roster')
+    from hrms_employees x where x.active and x.role in ('admin','hr') and x.id <> e.id;
+end $$;
+
+-- requests: a single date must match the weekday asked for
+create or replace function public.hrms_request_roster(p_token uuid, p_from date, p_days int[], p_until date, p_reason text) returns void
+language plpgsql security definer set search_path = public as $$
+declare e public.hrms_employees := hrms_me(p_token); d smallint[];
+begin
+  if p_from is null or p_from < hrms_today() then raise exception 'The change must start today or later'; end if;
+  if p_until is not null and p_until < p_from then raise exception 'The end date is before the start date'; end if;
+  if coalesce(trim(p_reason), '') = '' then raise exception 'Please give a reason'; end if;
+  if exists (select 1 from unnest(coalesce(p_days, '{}')) v where v < 0 or v > 6) then raise exception 'Unknown day'; end if;
+  select coalesce(array_agg(distinct v::smallint order by v::smallint), '{}') into d from unnest(coalesce(p_days, '{}')) v;
+  if cardinality(d) = 0 then raise exception 'No weekly off can only be set by Admin'; end if;
+  if cardinality(d) > 6 then raise exception 'Choose your weekly off day(s)'; end if;
+  if p_until is not null and p_until - p_from < 6 and not exists (select 1 from generate_series(p_from, p_until, interval '1 day') g where extract(dow from g)::smallint = any (d)) then
+    raise exception '% to % has no %. To take one date off, choose "One day off".',
+      to_char(p_from, 'Dy DD Mon'), to_char(p_until, 'Dy DD Mon'), hrms_days_txt(d); end if;
+  if exists (select 1 from hrms_roster_req where emp = e.id and st in ('pending','clarify')) then raise exception 'You already have a request waiting. Withdraw it first to send a new one.'; end if;
+  insert into hrms_roster_req(emp, eff_from, until, off, reason, kind) values (e.id, p_from, p_until, d, left(trim(p_reason), 200), case when p_until is null then 'permanent' else 'temporary' end);
+  perform hrms_note(x.id, e.name || ' (' || e.id || ') asked to change weekly off to ' || hrms_days_txt(d) || ' from ' || to_char(p_from, 'Dy DD Mon') ||
+    case when p_until is not null then ' until ' || to_char(p_until, 'Dy DD Mon') else '' end || '. Approve or reject it in Roster.', 'roster')
+    from hrms_employees x where x.active and x.role in ('admin','hr') and x.id <> e.id;
+end $$;
+
+-- approval: one-day requests become overrides; a temporary request whose dates hold none of the asked weekdays is refused
+create or replace function public.hrms_decide_roster(p_token uuid, p_id bigint, p_ok boolean, p_reply text default '') returns void
+language plpgsql security definer set search_path = public as $$
+declare e public.hrms_employees := hrms_me(p_token); q public.hrms_roster_req; d smallint[];
+begin
+  if e.role not in ('admin','hr') then raise exception 'Only Admin or HR can approve roster changes'; end if;
+  select * into q from hrms_roster_req where id = p_id and st in ('pending','clarify') for update;
+  if q.id is null then raise exception 'Request not found or already decided'; end if;
+  if q.emp = e.id and e.role <> 'admin' then raise exception 'Someone else must approve your own request'; end if;
+  if p_ok then
+    if q.kind = 'oneday' then
+      perform hrms_ovr_put(e, q.emp, q.swap_new, 'off', null, 'Approved request: ' || q.reason, q.id);
+    elsif q.kind = 'swap' then
+      if q.swap_old < hrms_today() then raise exception 'The swap date has passed. Reject it, or record what happened with Past-date correction.'; end if;
+      d := hrms_swap_days(q.emp, q.swap_old, q.swap_new);
+      perform hrms_roster_apply(e.id, q.emp, greatest(q.eff_from, hrms_today()), d::int[], q.until,
+        'One-time swap: ' || to_char(q.swap_old, 'Dy DD Mon') || ' → ' || to_char(q.swap_new, 'Dy DD Mon') || '. ' || q.reason, 'request');
+    else
+      if q.until is not null and q.until < hrms_today() then raise exception 'This request has already ended'; end if;
+      if q.until is not null and q.until - q.eff_from < 6 and not exists (select 1 from generate_series(q.eff_from, q.until, interval '1 day') g where extract(dow from g)::smallint = any (q.off)) then
+        raise exception 'Day and date do not match: % to % has no %. Ask the employee to clarify, or set the date with Edit individual date.',
+          to_char(q.eff_from, 'Dy DD Mon'), to_char(q.until, 'Dy DD Mon'), hrms_days_txt(q.off); end if;
+      perform hrms_roster_apply(e.id, q.emp, greatest(q.eff_from, hrms_today()), q.off::int[], q.until, 'Approved request: ' || q.reason, 'request');
+    end if;
+  end if;
+  update hrms_roster_req set st = case when p_ok then 'approved' else 'rejected' end, by_emp = e.id, decided_at = now(), reply = left(coalesce(p_reply, ''), 200),
+         thread = thread || jsonb_build_array(jsonb_build_object('by', e.id, 'at', now(), 'msg', case when p_ok then 'Approved' else 'Rejected' end ||
+                    case when coalesce(p_reply, '') <> '' then ': ' || left(p_reply, 200) else '' end))
+   where id = q.id;
+  if q.kind <> 'oneday' or not p_ok then
+    perform hrms_note(q.emp, e.name || case when p_ok then ' approved' else ' rejected' end || ' your ' ||
+      case when q.kind = 'swap' then 'weekly off swap (' || to_char(q.swap_old, 'Dy DD Mon') || ' → ' || to_char(q.swap_new, 'Dy DD Mon') || ')'
+           when q.kind = 'oneday' then 'request for ' || to_char(q.swap_new, 'Dy DD Mon') || ' off'
+           else 'weekly off change to ' || hrms_days_txt(q.off) || ' from ' || to_char(q.eff_from, 'Dy DD Mon') end ||
+      case when coalesce(p_reply, '') <> '' then ': ' || p_reply else '' end || '.', 'roster');
+  end if;
+end $$;
+
+create or replace function public.hrms_overrides(p_token uuid) returns json
+language plpgsql stable security definer set search_path = public as $$
+declare e public.hrms_employees := hrms_me(p_token);
+begin
+  return (select coalesce(json_agg(json_build_object('id', o.id, 'emp', o.emp, 'day', o.day, 'set', o.set_to, 'ltype', o.ltype, 'orig', o.orig, 'leave_id', o.leave_id,
+      'reason', o.reason, 'st', o.st, 'by', o.by_emp, 'at', o.at, 'end_by', o.end_by, 'end_at', o.end_at, 'end_reason', o.end_reason, 'replaced_by', o.replaced_by, 'req', o.req_id) order by o.day desc, o.id desc), '[]')
+    from hrms_day_override o where o.emp in (select hrms_scope(e)));
+end $$;
+
+do $$ declare f text; begin
+  foreach f in array array['hrms_is_off_base(text,date)','hrms_ovr_end(text,hrms_day_override,text,text)','hrms_ovr_put(hrms_employees,text,date,text,text,text,bigint)','hrms_ovr_word(text,text)'] loop
+    begin execute format('revoke all on function public.%s from public, anon, authenticated', f); exception when undefined_function then null; end;
+  end loop;
+  foreach f in array array['hrms_set_override(uuid,text,date,text,text,text)','hrms_cancel_override(uuid,bigint,text)','hrms_request_oneday(uuid,date,text)',
+      'hrms_request_roster(uuid,date,integer[],date,text)','hrms_decide_roster(uuid,bigint,boolean,text)','hrms_overrides(uuid)'] loop
+    execute format('revoke all on function public.%s from public', f);
+    execute format('grant execute on function public.%s to anon, authenticated', f);
+  end loop;
+end $$;
+
+create or replace function public.hrms_hr_data(p_token uuid) returns json
+language plpgsql stable security definer set search_path = public as $$
+declare e public.hrms_employees := hrms_me(p_token); boss boolean := e.role in ('admin','hr');
+begin
+  return json_build_object(
+    'leave_types', (select coalesce(json_agg(json_build_object('name', t.name, 'label', t.label, 'paid', t.paid, 'quota', t.quota, 'half', t.half, 'active', t.active) order by t.sort, t.name), '[]') from hrms_leave_types t),
+    'leaves', (select coalesce(json_agg(json_build_object('id', l.id, 'emp', l.emp, 'type', l.type, 'from', l.from_d, 'to', l.to_d, 'half', l.half,
+        'reason', l.reason, 'st', l.st, 'applied', l.applied, 'by', l.by_emp, 'src', l.src, 'corr_of', l.corr_of, 'corr_reason', l.corr_reason,
+        'corr_by', l.corr_by, 'corr_at', l.corr_at, 'dec_at', l.dec_at) order by l.id desc), '[]')
+        from hrms_leaves l where l.emp in (select hrms_scope(e))),
+    'leave_open', (select coalesce(json_agg(json_build_object('emp', o.emp, 'type', o.type, 'yr', o.yr, 'opening', o.opening, 'note', o.note)), '[]')
+        from hrms_leave_open o where o.emp in (select hrms_scope(e))),
+    'adj', (select coalesce(json_agg(json_build_object('id', a.id, 'emp', a.emp, 'ym', a.ym, 'amt', a.amt, 'reason', a.reason, 'kind', a.kind, 'st', a.st,
+        'by', a.by_emp, 'at', a.at, 'dec_by', a.dec_by, 'dec_at', a.dec_at, 'dec_note', a.dec_note) order by a.at), '[]')
+        from hrms_adj a where boss or a.emp = e.id),
+    'arrears', (select coalesce(json_agg(json_build_object('id', a.id, 'emp', a.emp, 'of', a.of_ym, 'pay', a.pay_ym, 'approved_gross', a.approved_gross,
+        'revised_gross', a.revised_gross, 'amt', a.amt, 'rev', a.rev_id, 'reason', a.reason, 'st', a.st, 'by', a.by_emp, 'at', a.at) order by a.at), '[]')
+        from hrms_arrears a where boss or a.emp = e.id),
+    'runs', (select coalesce(json_agg(row_to_json(r)), '[]') from hrms_payroll_run r),
+    'slips', (select coalesce(json_agg(json_build_object('emp', p.emp, 'ym', p.ym, 'version', p.version, 'net', p.net, 'by', p.by_emp, 'at', p.at)), '[]')
+        from hrms_payslips p where boss or p.emp = e.id),
+    'exits', (select coalesce(json_object_agg(x.id, json_build_object('date', x.exit_date, 'reason', x.exit_reason)), '{}')
+        from hrms_employees x where x.exit_date is not null and x.id in (select hrms_scope(e))),
+    'rules', (select pay_rules from hrms_settings where id = 1),
+    'roster_reqs', hrms_roster_reqs(p_token),
+    'overrides', hrms_overrides(p_token));
+end $$;
+
+-- ---------- Dec 10 (b): adjustment types: salary correction (either way) and other approved addition ----------
+create or replace function public.hrms_adj_ded_kinds() returns text[] language sql immutable as $$
+  select array['Approved deduction','Unpaid leave / LOP adjustment','Approved recovery','Salary correction (deduction)','Other authorised deduction'] $$;
+create or replace function public.hrms_adj_kinds() returns text[] language sql immutable as $$
+  select array['Sales incentive','Performance incentive','Bonus','Overtime','Reimbursement','Salary correction','Other allowance','Other approved addition'] || hrms_adj_ded_kinds() $$;
+create or replace function public.hrms_add_adj2(p_token uuid, p_emp text, p_ym text, p_kind text, p_amt numeric, p_reason text) returns bigint
+language plpgsql security definer set search_path = public as $$
+declare e public.hrms_employees := hrms_me(p_token); ded boolean; aid bigint; st_ text;
+begin
+  if e.role not in ('admin','hr') then raise exception 'Only HR or Admin can adjust pay'; end if;
+  if not (p_kind = any (hrms_adj_kinds())) then raise exception 'Unknown adjustment type'; end if;
+  if coalesce(p_amt, 0) <= 0 then raise exception 'Enter an amount above zero'; end if;
+  if coalesce(trim(p_reason), '') = '' then raise exception 'Please give a reason'; end if;
+  if coalesce(p_ym, '') !~ '^[0-9]{4}-[0-9]{2}$' then raise exception 'Unknown month'; end if;
+  if not exists (select 1 from hrms_employees where id = p_emp) then raise exception 'Employee not found'; end if;
+  if exists (select 1 from hrms_payroll where emp = p_emp and ym = p_ym and st = 'approved') then
+    raise exception 'The % payroll is approved and locked. Add it to an open month, or Admin can use Correct payroll.', hrms_ym_label(p_ym); end if;
+  ded := p_kind = any (hrms_adj_ded_kinds());
+  st_ := case when e.role = 'admin' then 'approved' else 'pending' end;
+  insert into hrms_adj(emp, ym, amt, reason, by_emp, kind, st, dec_by, dec_at)
+  values (p_emp, p_ym, case when ded then -round(p_amt) else round(p_amt) end, left(trim(p_reason), 120), e.id, p_kind, st_,
+          case when st_ = 'approved' then e.id end, case when st_ = 'approved' then now() end)
+  returning id into aid;
+  insert into hrms_pay_audit(by_emp, emp, ym, action, amount, detail, reason)
+  values (e.id, p_emp, p_ym, 'adjustment', case when ded then -round(p_amt) else round(p_amt) end, p_kind || case when st_ = 'pending' then ' (waiting for Admin approval)' else '' end, trim(p_reason));
+  if st_ = 'approved' then
+    perform hrms_note(p_emp, p_kind || ' of ' || hrms_fmt_inr(round(p_amt)) || case when ded then ' deducted from' else ' added to' end || ' your ' ||
+                      hrms_ym_label(p_ym) || ' pay: ' || trim(p_reason) || '.', 'payslip');
+  else
+    perform hrms_note(x.id, e.name || ' added ' || lower(p_kind) || ' of ' || hrms_fmt_inr(round(p_amt)) || ' for ' || (select name from hrms_employees where id = p_emp) ||
+                      ' (' || hrms_ym_label(p_ym) || '). Approve it in Payroll.', 'payroll') from hrms_employees x where x.active and x.role = 'admin';
+  end if;
+  return aid;
+end $$;
+revoke all on function public.hrms_adj_ded_kinds() from public, anon, authenticated;
+revoke all on function public.hrms_adj_kinds() from public, anon, authenticated;
 -- Starting data: settings + the Chefpy team (sample people; replace with real staff in the Team screen)
 insert into public.hrms_settings(id) values (1) on conflict (id) do nothing;
 insert into public.hrms_employees(id,name,role,dept,title,salary,mgr,phone,bank,pw_hash) values
