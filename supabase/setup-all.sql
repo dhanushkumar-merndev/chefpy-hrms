@@ -3618,6 +3618,333 @@ begin
 end $$;
 revoke all on function public.hrms_adj_ded_kinds() from public, anon, authenticated;
 revoke all on function public.hrms_adj_kinds() from public, anon, authenticated;
+-- ---------- Dec 14: booking revenue was dropped unless the outcome was "Converted"; executives can mark a logged call as booked ----------
+create or replace function public.hrms_log_call(p_token uuid, p_lead text, p_phone text, p_out text, p_dur int, p_rev numeric, p_note text) returns void
+language plpgsql security definer set search_path = public as $$
+declare e public.hrms_employees := hrms_me(p_token); td date := hrms_today(); d public.hrms_days; dur int; open_kind text;
+        v_out text := case when coalesce(p_rev, 0) > 0 and p_out in ('Connected','Callback') then 'Converted' else p_out end;  -- a booking amount on a connected call means it converted
+begin
+  if v_out not in ('Connected','No answer','Callback','Converted') then raise exception 'Unknown outcome'; end if;
+  if coalesce(trim(p_lead), '') = '' then raise exception 'Customer name is required'; end if;
+  dur := case when v_out = 'No answer' then 0 else least(greatest(0, coalesce(p_dur, 0)), 4 * 3600) end;
+  insert into hrms_calls(emp, lead, phone, outcome, dur_sec, rev, note)
+  values (e.id, left(trim(p_lead), 80), left(coalesce(p_phone, ''), 20), v_out, dur,
+          case when v_out = 'Converted' then greatest(0, coalesce(p_rev, 0)) else 0 end, left(coalesce(p_note, ''), 120));
+  if v_out = 'Converted' and e.mgr is not null then
+    perform hrms_note(e.mgr, e.name || ' booked ' || hrms_fmt_inr(coalesce(p_rev, 0)) || ' with ' || trim(p_lead) || '.', 'sales');
+  end if;
+  perform hrms_lock(e.id);
+  select * into d from hrms_days where emp = e.id and day = td;
+  if d.emp is null or d.out_at is not null then return; end if;
+  if dur > 0 then
+    insert into hrms_segments(emp, day, kind, start_at, end_at) values (e.id, td, 'work', greatest(d.in_at, now() - dur * interval '1 second'), now());
+    perform hrms_normalize_day(e.id, td);
+  end if;
+  select kind into open_kind from hrms_segments where emp = e.id and day = td and end_at is null order by start_at desc limit 1;
+  if open_kind = 'idle' then
+    perform hrms_close_open(e.id, now());
+    insert into hrms_segments(emp, day, kind, start_at) values (e.id, td, 'work', now());
+  end if;
+  delete from hrms_segments where emp = e.id and day = td and end_at is not null and end_at <= start_at;
+  update hrms_days set last_active = now(), last_seen = now() where emp = e.id and day = td;
+end $$;
+
+create or replace function public.hrms_book_call(p_token uuid, p_id bigint, p_rev numeric) returns void
+language plpgsql security definer set search_path = public as $$
+declare e public.hrms_employees := hrms_me(p_token); c public.hrms_calls; x public.hrms_employees;
+begin
+  select * into c from hrms_calls where id = p_id for update;
+  if c.id is null then raise exception 'Call not found'; end if;
+  if c.emp <> e.id and e.role not in ('admin','hr') then raise exception 'You can only change your own calls'; end if;
+  if coalesce(p_rev, 0) <= 0 then raise exception 'Enter the booking amount'; end if;
+  if p_rev > 10000000 then raise exception 'Check the booking amount'; end if;
+  if c.day < date_trunc('month', hrms_today())::date and e.role <> 'admin' then raise exception 'Calls from earlier months can only be changed by Admin'; end if;
+  if exists (select 1 from hrms_payroll where emp = c.emp and ym = to_char(c.day, 'YYYY-MM') and st = 'approved') then
+    raise exception 'The % payroll is approved and locked', hrms_ym_label(to_char(c.day, 'YYYY-MM')); end if;
+  update hrms_calls set outcome = 'Converted', rev = round(p_rev) where id = c.id;
+  select * into x from hrms_employees where id = c.emp;
+  if x.mgr is not null and x.mgr <> e.id then
+    perform hrms_note(x.mgr, x.name || ' booked ' || hrms_fmt_inr(round(p_rev)) || ' with ' || c.lead || ' (call on ' || to_char(c.day, 'DD Mon') || ').', 'sales');
+  end if;
+end $$;
+revoke all on function public.hrms_book_call(uuid,bigint,numeric) from public;
+grant execute on function public.hrms_book_call(uuid,bigint,numeric) to anon, authenticated;
+-- ---------- Dec 14 (b): HR can correct attendance (times, half day, leave) and calls, like Admin; nobody corrects their own ----------
+create or replace function public.hrms_admin_hr(p_token uuid, p_emp text default null) returns public.hrms_employees
+language plpgsql stable security definer set search_path = public as $$
+declare e public.hrms_employees := hrms_me(p_token);
+begin
+  if e.role not in ('admin','hr') then raise exception 'Only Admin or HR can do this'; end if;
+  if e.role = 'hr' and p_emp is not null and p_emp = e.id then raise exception 'Someone else (Admin) must correct your own record'; end if;
+  return e;
+end $$;
+revoke all on function public.hrms_admin_hr(uuid,text) from public, anon, authenticated;
+
+
+create or replace function public.hrms_set_day(p_token uuid, p_emp text, p_day date, p_in text, p_out text, p_brk int, p_idle int) returns void
+language plpgsql security definer set search_path = public as $$
+declare e public.hrms_employees := hrms_admin_hr(p_token, p_emp); tin timestamptz; tout timestamptz;
+  b interval := make_interval(mins => greatest(0, coalesce(p_brk, 0))); i interval := make_interval(mins => greatest(0, coalesce(p_idle, 0))); w timestamptz;
+begin
+  if not exists (select 1 from hrms_employees where id = p_emp) then raise exception 'Employee not found'; end if;
+  if p_day > hrms_today() then raise exception 'You cannot edit a future day'; end if;
+  if coalesce(p_in, '') = '' then raise exception 'Check-in time is required'; end if;
+  tin := (p_day + p_in::time) at time zone 'Asia/Kolkata';
+  if coalesce(p_out, '') <> '' then
+    tout := (p_day + p_out::time) at time zone 'Asia/Kolkata';
+    if tout <= tin then raise exception 'Check-out must be after check-in'; end if;
+    if tout - tin < b + i then raise exception 'Break and idle time are longer than the working day'; end if;
+  elsif p_day < hrms_today() then raise exception 'Check-out time is required for a past day';
+  elsif tin > now() then raise exception 'Check-in time is later than now';
+  elsif now() - tin < b + i then raise exception 'Break and idle time are longer than the time since check-in';
+  end if;
+  delete from hrms_segments where emp = p_emp and day = p_day;
+  insert into hrms_days(emp, day, in_at, out_at, last_seen) values (p_emp, p_day, tin, tout, coalesce(tout, now()))
+  on conflict (emp, day) do update set in_at = excluded.in_at, out_at = excluded.out_at, last_seen = excluded.last_seen;
+  w := coalesce(tout, now()) - b - i;
+  insert into hrms_segments(emp, day, kind, start_at, end_at) values (p_emp, p_day, 'work', tin, w);
+  if b > interval '0' then insert into hrms_segments(emp, day, kind, start_at, end_at) values (p_emp, p_day, 'break', w, w + b); end if;
+  if i > interval '0' then insert into hrms_segments(emp, day, kind, start_at, end_at) values (p_emp, p_day, 'idle', w + b, w + b + i); end if;
+  if tout is null then insert into hrms_segments(emp, day, kind, start_at) values (p_emp, p_day, 'work', now()); end if;
+  if p_emp <> e.id then perform hrms_note(p_emp, e.name || ' updated your attendance for ' || to_char(p_day, 'Dy DD Mon') || '.', 'attendance'); end if;
+end $$;
+
+create or replace function public.hrms_delete_day(p_token uuid, p_emp text, p_day date) returns void
+language plpgsql security definer set search_path = public as $$
+declare e public.hrms_employees := hrms_admin_hr(p_token, p_emp);
+begin
+  delete from hrms_segments where emp = p_emp and day = p_day;
+  delete from hrms_days where emp = p_emp and day = p_day;
+  if p_emp <> e.id then perform hrms_note(p_emp, e.name || ' removed your attendance record for ' || to_char(p_day, 'Dy DD Mon') || '.', 'attendance'); end if;
+end $$;
+
+create or replace function public.hrms_leave_fix(p_token uuid, p_emp text, p_day date, p_set text, p_type text, p_reason text) returns void
+language plpgsql security definer set search_path = public as $$
+declare e public.hrms_employees := hrms_admin_hr(p_token, p_emp); l public.hrms_leaves; first_id bigint; txt text;
+begin
+  if coalesce(trim(p_reason), '') = '' then raise exception 'Please enter the reason for the correction'; end if;
+  if p_set not in ('full','H1','H2','none') then raise exception 'Unknown correction'; end if;
+  if p_day > hrms_today() then raise exception 'Future dates are changed through leave requests'; end if;
+  if not exists (select 1 from hrms_employees where id = p_emp) then raise exception 'Employee not found'; end if;
+  if p_set <> 'none' and hrms_is_off(p_emp, p_day) then raise exception '% is a weekly off. Correct the roster first if that is wrong.', to_char(p_day, 'Dy DD Mon'); end if;
+  for l in select * from hrms_leaves where emp = p_emp and st in ('approved','pending') and from_d <= p_day and to_d >= p_day order by id loop
+    first_id := coalesce(first_id, l.id);
+    update hrms_leaves set st = 'corrected', corr_reason = left(trim(p_reason), 300), corr_by = e.id, corr_at = now() where id = l.id;
+    if l.from_d < p_day then
+      insert into hrms_leaves(emp, type, from_d, to_d, half, reason, st, applied, by_emp, src, corr_of, dec_at)
+      values (l.emp, l.type, l.from_d, p_day - 1, l.half, l.reason, l.st, l.applied, l.by_emp, 'split', l.id, l.dec_at); end if;
+    if l.to_d > p_day then
+      insert into hrms_leaves(emp, type, from_d, to_d, half, reason, st, applied, by_emp, src, corr_of, dec_at)
+      values (l.emp, l.type, p_day + 1, l.to_d, l.half, l.reason, l.st, l.applied, l.by_emp, 'split', l.id, l.dec_at); end if;
+  end loop;
+  if p_set <> 'none' then
+    perform hrms_leave_check(p_emp, p_type, p_day, p_day, case when p_set = 'full' then null else p_set end, null, false);
+    insert into hrms_leaves(emp, type, from_d, to_d, half, reason, st, by_emp, src, corr_of, corr_reason, corr_by, corr_at, dec_at)
+    values (p_emp, p_type, p_day, p_day, case when p_set = 'full' then null else p_set end, left(trim(p_reason), 200), 'approved', e.id,
+            'correction', first_id, left(trim(p_reason), 300), e.id, now(), now());
+  end if;
+  txt := case p_set when 'none' then 'no leave' when 'full' then 'full-day ' || lower(p_type) || ' leave' else p_set || ' ' || lower(p_type) || ' leave (' ||
+         case p_set when 'H1' then 'first' else 'second' end || ' half)' end;
+  if p_emp <> e.id then perform hrms_note(p_emp, e.name || ' corrected ' || to_char(p_day, 'Dy DD Mon') || ' to ' || txt || ': ' || trim(p_reason) || '.', 'leaves'); end if;
+end $$;
+
+create or replace function public.hrms_update_call(p_token uuid, p_id bigint, p_lead text, p_phone text, p_out text, p_dur int, p_rev numeric, p_note text) returns void
+language plpgsql security definer set search_path = public as $$
+declare e public.hrms_employees := hrms_admin_hr(p_token);
+begin
+  if coalesce(trim(p_lead), '') = '' then raise exception 'Customer name is required'; end if;
+  if p_out not in ('Connected','No answer','Callback','Converted') then raise exception 'Unknown outcome'; end if;
+  update hrms_calls set lead = left(trim(p_lead), 80), phone = left(coalesce(p_phone, ''), 20), outcome = p_out,
+         dur_sec = case when p_out = 'No answer' then 0 else greatest(0, coalesce(p_dur, 0)) end,
+         rev = case when p_out = 'Converted' then greatest(0, coalesce(p_rev, 0)) else 0 end, note = left(coalesce(p_note, ''), 120)
+   where id = p_id;
+  if not found then raise exception 'Call not found'; end if;
+end $$;
+
+create or replace function public.hrms_delete_call(p_token uuid, p_id bigint) returns void
+language plpgsql security definer set search_path = public as $$
+declare e public.hrms_employees := hrms_admin_hr(p_token);
+begin
+  delete from hrms_calls where id = p_id;
+end $$;
+-- ---------- Dec 14 (c): paid leave only after the probation period (default 3 months from joining) ----------
+do $$ begin
+  if not exists (select 1 from information_schema.columns where table_schema = 'public' and table_name = 'hrms_leave_types' and column_name = 'probation') then
+    alter table public.hrms_leave_types add column probation boolean not null default false;
+    update public.hrms_leave_types set probation = true where name in ('Casual','Sick','Earned');
+  end if;
+end $$;
+alter table public.hrms_settings add column if not exists probation_months int not null default 3;
+alter table public.hrms_settings drop constraint if exists hrms_settings_probation_check;
+alter table public.hrms_settings add constraint hrms_settings_probation_check check (probation_months between 0 and 24);
+
+-- first date this leave type can be used by this employee (null = no probation rule)
+create or replace function public.hrms_leave_from(p_emp text, p_type text) returns date
+language sql stable security definer set search_path = public as $$
+  select case when t.probation and x.joined is not null and s.probation_months > 0 then (x.joined + make_interval(months => s.probation_months))::date end
+    from hrms_leave_types t, hrms_employees x, hrms_settings s where t.name = p_type and x.id = p_emp and s.id = 1 $$;
+
+create or replace function public.hrms_probation_check(p_emp text, p_type text, p_from date) returns void
+language plpgsql stable security definer set search_path = public as $$
+declare d date := hrms_leave_from(p_emp, p_type);
+begin
+  if d is not null and p_from < d then
+    raise exception '% can be used from % (after % months'' probation from joining). Until then use Unpaid leave (LOP).',
+      (select label from hrms_leave_types where name = p_type), to_char(d, 'DD Mon YYYY'), (select probation_months from hrms_settings where id = 1);
+  end if;
+end $$;
+
+-- Admin: probation length and which leave types it applies to
+create or replace function public.hrms_set_probation(p_token uuid, p_months int, p_types text[]) returns void
+language plpgsql security definer set search_path = public as $$
+declare e public.hrms_employees := hrms_admin(p_token);
+begin
+  if p_months is null or p_months < 0 or p_months > 24 then raise exception 'Probation must be 0 to 24 months'; end if;
+  update hrms_settings set probation_months = p_months where id = 1;
+  update hrms_leave_types set probation = (name = any (coalesce(p_types, '{}'::text[]))) where name is not null;
+end $$;
+
+create or replace function public.hrms_leave_check(p_emp text, p_type text, p_from date, p_to date, p_half text, p_skip bigint, p_balance boolean) returns numeric
+language plpgsql stable security definer set search_path = public as $$
+declare t public.hrms_leave_types; n numeric; left_ numeric; v_yr int := extract(year from p_from);
+begin
+  select * into t from hrms_leave_types where name = p_type and active;
+  if t.name is null then raise exception 'Unknown leave type'; end if;
+  perform hrms_probation_check(p_emp, p_type, p_from);
+  if p_to < p_from then raise exception 'End date is before start date'; end if;
+  if p_half is not null then
+    if p_half not in ('H1','H2') then raise exception 'Choose first half (H1) or second half (H2)'; end if;
+    if not t.half then raise exception '% cannot be taken as a half day', t.label; end if;
+    if p_to <> p_from then raise exception 'A half-day leave is for one date'; end if;
+    if hrms_is_off(p_emp, p_from) then raise exception '% is a weekly off', to_char(p_from, 'Dy DD Mon'); end if;
+    n := 0.5;
+  else
+    n := hrms_emp_workdays(p_emp, p_from, p_to);
+    if n = 0 then raise exception 'Those dates are all weekly offs'; end if;
+  end if;
+  if extract(year from p_to) <> v_yr then raise exception 'Split leave that crosses into the next year into two requests'; end if;
+  -- the same date cannot be taken twice, except first half + second half
+  if exists (select 1 from hrms_leaves l where l.emp = p_emp and l.st in ('pending','approved') and l.id is distinct from p_skip
+               and l.from_d <= p_to and l.to_d >= p_from
+               and not (l.half is not null and p_half is not null and l.half <> p_half)) then
+    raise exception 'There is already a leave on % for those dates', case when p_from = p_to then to_char(p_from, 'Dy DD Mon') else 'some of' end; end if;
+  if p_balance then
+    if p_type = 'Comp off' then
+      left_ := hrms_comp_left(p_emp) + coalesce((select hrms_leave_units(l) from hrms_leaves l where l.id = p_skip and l.type = 'Comp off' and l.st in ('approved','pending')), 0);
+      if left_ < n then raise exception 'Not enough comp off: % day(s) left', hrms_num(greatest(left_, 0)); end if;
+    elsif t.quota is not null then
+      left_ := t.quota + coalesce((select opening from hrms_leave_open where emp = p_emp and type = p_type and yr = extract(year from p_from)), 0)
+             - hrms_leave_used(p_emp, p_type, v_yr, true)
+             + coalesce((select hrms_leave_units(l) from hrms_leaves l where l.id = p_skip and l.st in ('approved','pending')), 0);
+      if left_ < n then raise exception 'Not enough % left: % day(s) available', lower(t.label), hrms_num(greatest(left_, 0)); end if;
+    end if;
+  end if;
+  return n;
+end $$;
+
+create or replace function public.hrms_decide_leave(p_token uuid, p_id bigint, p_st text) returns void
+language plpgsql security definer set search_path = public as $$
+declare e public.hrms_employees := hrms_me(p_token); l public.hrms_leaves; owner public.hrms_employees; t public.hrms_leave_types;
+begin
+  if p_st not in ('approved','rejected') then raise exception 'Unknown decision'; end if;
+  select * into l from hrms_leaves where id = p_id;
+  if l.id is null then raise exception 'Leave request not found'; end if;
+  if l.st <> 'pending' then raise exception 'This request is already %', l.st; end if;
+  select * into owner from hrms_employees where id = l.emp;
+  select * into t from hrms_leave_types where name = l.type;
+  if l.emp = e.id or not (e.role in ('admin','hr') or (e.role = 'manager' and owner.mgr = e.id)) then
+    raise exception 'You cannot decide this request'; end if;
+  if p_st = 'approved' then perform hrms_probation_check(l.emp, l.type, l.from_d); end if;
+  update hrms_leaves set st = p_st, by_emp = e.id, dec_at = now() where id = p_id;
+  perform hrms_note(l.emp, e.name || ' ' || p_st || ' your ' || lower(coalesce(t.label, l.type)) || ' for ' || to_char(l.from_d, 'Dy DD Mon') ||
+     case when l.half is not null then ' (' || l.half || ')' when l.to_d <> l.from_d then ' to ' || to_char(l.to_d, 'Dy DD Mon') else '' end || '.' ||
+     case when p_st = 'approved' then case when coalesce(t.paid, true) then ' It is paid and shows in attendance.' else ' It is unpaid: salary for it is deducted.' end else '' end, 'leaves');
+end $$;
+
+create or replace function public.hrms_ovr_put(e public.hrms_employees, p_emp text, p_day date, p_set text, p_type text, p_reason text, p_req bigint) returns bigint
+language plpgsql security definer set search_path = public as $$
+declare x public.hrms_employees; cur public.hrms_day_override; base_off boolean; orig text; lid bigint; oid bigint; lv record; h text;
+begin
+  select * into x from hrms_employees where id = p_emp;
+  if x.id is null then raise exception 'Employee not found'; end if;
+  if p_set not in ('off','work','leave_full','H1','H2') then raise exception 'Choose what the date becomes'; end if;
+  if p_day is null or p_day < hrms_today() then raise exception 'One-day overrides are for today or future dates. For earlier dates use Past-date correction.'; end if;
+  if x.joined is not null and p_day < x.joined then raise exception '% is before % joined', to_char(p_day, 'Dy DD Mon YYYY'), x.name; end if;
+  if x.exit_date is not null and p_day > x.exit_date then raise exception '% is after % leaves (%)', to_char(p_day, 'Dy DD Mon YYYY'), x.name, to_char(x.exit_date, 'DD Mon YYYY'); end if;
+  if coalesce(trim(p_reason), '') = '' then raise exception 'Please enter the reason'; end if;
+  if exists (select 1 from hrms_payroll where emp = p_emp and ym = to_char(p_day, 'YYYY-MM') and st = 'approved') then
+    raise exception 'The % payroll is approved and locked', hrms_ym_label(to_char(p_day, 'YYYY-MM')); end if;
+  if exists (select 1 from hrms_payouts where emp = p_emp and ym = to_char(p_day, 'YYYY-MM')) then
+    raise exception '%''s salary for % is already paid, so that month''s roster cannot change', x.name, hrms_ym_label(to_char(p_day, 'YYYY-MM')); end if;
+  select * into cur from hrms_day_override where emp = p_emp and day = p_day and st = 'active' for update;
+  base_off := hrms_is_off_base(p_emp, p_day);
+  -- what the date was before any override: weekly off / working day, plus leave already on it
+  select string_agg(case when l.half is null then 'full-day ' else l.half || ' ' end || lower(l.type) || ' leave (' || l.st || ')', ', ') into h
+    from hrms_leaves l where l.emp = p_emp and l.st in ('approved','pending') and l.from_d <= p_day and l.to_d >= p_day and (cur.leave_id is null or l.id <> cur.leave_id);
+  orig := case when base_off then 'Weekly off' else 'Working day' end || coalesce(' with ' || h, '');
+  if p_set = 'off' and h is not null then raise exception '% already has %. Cancel or correct that leave first.', to_char(p_day, 'Dy DD Mon'), h; end if;
+  if p_set in ('leave_full','H1','H2') then
+    if p_type is null or not exists (select 1 from hrms_leave_types where name = p_type and active) then raise exception 'Choose the leave type'; end if;
+    perform hrms_probation_check(p_emp, p_type, p_day);
+    if p_set in ('H1','H2') and not (select half from hrms_leave_types where name = p_type) then raise exception '% cannot be taken as a half day', p_type; end if;
+    if h is not null then raise exception '% already has %. Cancel or correct that leave first.', to_char(p_day, 'Dy DD Mon'), h; end if;
+    if base_off then raise exception '% is a weekly off. Make it a working day instead, or choose a working date.', to_char(p_day, 'Dy DD Mon'); end if;
+  end if;
+  if p_set = 'off' and base_off and cur.id is null then raise exception '% is already a weekly off', to_char(p_day, 'Dy DD Mon'); end if;
+  if p_set = 'work' and not base_off and cur.id is null then raise exception '% is already a working day', to_char(p_day, 'Dy DD Mon'); end if;
+  if cur.id is not null and cur.set_to = p_set and coalesce(cur.ltype, '') = coalesce(p_type, '') then raise exception 'This override is already in place'; end if;
+  if cur.id is not null then perform hrms_ovr_end(e.id, cur, 'replaced', p_reason); end if;
+  if p_set in ('leave_full','H1','H2') then
+    insert into hrms_leaves(emp, type, from_d, to_d, half, reason, st, by_emp, src, corr_reason, corr_by, corr_at, dec_at)
+    values (p_emp, p_type, p_day, p_day, case when p_set = 'leave_full' then null else p_set end, left(trim(p_reason), 200), 'approved', e.id,
+            'override', 'One-day override by ' || e.name, e.id, now(), now()) returning id into lid;
+  end if;
+  insert into hrms_day_override(emp, day, set_to, ltype, orig, leave_id, reason, by_emp, req_id)
+  values (p_emp, p_day, p_set, case when p_set in ('leave_full','H1','H2') then p_type end, orig, lid, left(trim(p_reason), 300), e.id, p_req) returning id into oid;
+  if cur.id is not null then update hrms_day_override set replaced_by = oid where id = cur.id; end if;
+  if p_emp <> e.id then
+    perform hrms_note(p_emp, e.name || ' changed ' || to_char(p_day, 'Dy DD Mon') || ' to ' || hrms_ovr_word(p_set, p_type) ||
+      ' (that date only; your regular weekly off is unchanged). Reason: ' || left(trim(p_reason), 120), 'roster');
+  end if;
+  return oid;
+end $$;
+
+create or replace function public.hrms_hr_data(p_token uuid) returns json
+language plpgsql stable security definer set search_path = public as $$
+declare e public.hrms_employees := hrms_me(p_token); boss boolean := e.role in ('admin','hr');
+begin
+  return json_build_object(
+    'leave_types', (select coalesce(json_agg(json_build_object('name', t.name, 'label', t.label, 'paid', t.paid, 'quota', t.quota, 'half', t.half, 'active', t.active, 'probation', t.probation) order by t.sort, t.name), '[]') from hrms_leave_types t),
+    'probation_months', (select probation_months from hrms_settings where id = 1),
+    'leaves', (select coalesce(json_agg(json_build_object('id', l.id, 'emp', l.emp, 'type', l.type, 'from', l.from_d, 'to', l.to_d, 'half', l.half,
+        'reason', l.reason, 'st', l.st, 'applied', l.applied, 'by', l.by_emp, 'src', l.src, 'corr_of', l.corr_of, 'corr_reason', l.corr_reason,
+        'corr_by', l.corr_by, 'corr_at', l.corr_at, 'dec_at', l.dec_at) order by l.id desc), '[]')
+        from hrms_leaves l where l.emp in (select hrms_scope(e))),
+    'leave_open', (select coalesce(json_agg(json_build_object('emp', o.emp, 'type', o.type, 'yr', o.yr, 'opening', o.opening, 'note', o.note)), '[]')
+        from hrms_leave_open o where o.emp in (select hrms_scope(e))),
+    'adj', (select coalesce(json_agg(json_build_object('id', a.id, 'emp', a.emp, 'ym', a.ym, 'amt', a.amt, 'reason', a.reason, 'kind', a.kind, 'st', a.st,
+        'by', a.by_emp, 'at', a.at, 'dec_by', a.dec_by, 'dec_at', a.dec_at, 'dec_note', a.dec_note) order by a.at), '[]')
+        from hrms_adj a where boss or a.emp = e.id),
+    'arrears', (select coalesce(json_agg(json_build_object('id', a.id, 'emp', a.emp, 'of', a.of_ym, 'pay', a.pay_ym, 'approved_gross', a.approved_gross,
+        'revised_gross', a.revised_gross, 'amt', a.amt, 'rev', a.rev_id, 'reason', a.reason, 'st', a.st, 'by', a.by_emp, 'at', a.at) order by a.at), '[]')
+        from hrms_arrears a where boss or a.emp = e.id),
+    'runs', (select coalesce(json_agg(row_to_json(r)), '[]') from hrms_payroll_run r),
+    'slips', (select coalesce(json_agg(json_build_object('emp', p.emp, 'ym', p.ym, 'version', p.version, 'net', p.net, 'by', p.by_emp, 'at', p.at)), '[]')
+        from hrms_payslips p where boss or p.emp = e.id),
+    'exits', (select coalesce(json_object_agg(x.id, json_build_object('date', x.exit_date, 'reason', x.exit_reason)), '{}')
+        from hrms_employees x where x.exit_date is not null and x.id in (select hrms_scope(e))),
+    'rules', (select pay_rules from hrms_settings where id = 1),
+    'roster_reqs', hrms_roster_reqs(p_token),
+    'overrides', hrms_overrides(p_token));
+end $$;
+
+do $$ declare f text; begin
+  foreach f in array array['hrms_leave_from(text,text)','hrms_probation_check(text,text,date)'] loop
+    execute format('revoke all on function public.%s from public, anon, authenticated', f);
+  end loop;
+  execute 'revoke all on function public.hrms_set_probation(uuid,integer,text[]) from public';
+  execute 'grant execute on function public.hrms_set_probation(uuid,integer,text[]) to anon, authenticated';
+end $$;
 -- Starting data: settings + the Chefpy team (sample people; replace with real staff in the Team screen)
 insert into public.hrms_settings(id) values (1) on conflict (id) do nothing;
 insert into public.hrms_employees(id,name,role,dept,title,salary,mgr,phone,bank,pw_hash) values
