@@ -329,6 +329,12 @@ i.ac{display:inline-block;font-style:normal;font-size:9px;font-weight:800;line-h
 .ssheet td.ss button:hover,.salbtn:hover{border-color:var(--chili);background:rgb(234 88 12/.08)}.ssheet td.ch{background:#fff7ed}.ssheet td.fz span{padding:4px 8px;display:inline-block;color:var(--mute)}.ssheet td.ss i{display:block;font-style:normal;font-size:10px;font-weight:700;color:#1d4ed8}.ssheet td.na{color:var(--mute)}
 .ssheet td:first-child,.ssheet th:first-child{position:sticky;left:0;background:var(--card,#fff);z-index:1}
 #verbar{position:fixed;left:50%;bottom:18px;transform:translateX(-50%);z-index:9999;background:#1f1a17;color:#fff;border-radius:12px;padding:10px 14px;display:flex;gap:12px;align-items:center;box-shadow:0 8px 24px rgb(0 0 0/.25);font-size:14px}
+.whobar{display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:8px 14px;margin-bottom:14px;font-size:14px}
+.whobar .eid,.cibar .eid{font-size:11px;font-weight:700;opacity:.7;margin-left:2px}.cibar .acts{display:flex;gap:8px;flex-wrap:wrap}
+.lrec{display:grid;gap:8px}.lrec small{color:var(--mute)}.lrec>div{display:flex;flex-wrap:wrap;gap:8px}.lrec span{display:inline-flex;align-items:stretch}.lrec span button{margin:0;min-height:0;height:auto;box-sizing:border-box}
+.lrec span button:first-child{display:grid;text-align:left;gap:1px;background:var(--panel);border:1px solid var(--line);border-radius:10px 0 0 10px;padding:7px 12px;cursor:pointer;font:inherit;color:inherit}
+.lrec span button:first-child small{font-size:11px}.lrec span button.on{border-color:var(--chili);box-shadow:0 0 0 2px rgb(234 88 12/.25)}
+.lrec .x{border:1px solid var(--line);border-left:0;border-radius:0 10px 10px 0;background:var(--panel);padding:0 9px;cursor:pointer;color:var(--mute);font-size:16px}
 </style>
 <script>new MutationObserver(()=>{for(const c of document.querySelectorAll('.stack td:not([data-l])')){let i=0,p=c;while(p=p.previousElementSibling)i+=p.colSpan;const t=c.closest('table');c.dataset.l=(t.tHead&&t.tHead.rows[0].cells[i])?t.tHead.rows[0].cells[i].textContent:''}}).observe(document,{childList:true,subtree:true})</script>
 </head>
@@ -1105,7 +1111,13 @@ function render(){const root=$('#root');
   <main id="main">${ciBanner()}${UI.view==='dash'||UI.view==='me'?offStrip():''}${V[UI.view]()}</main>
   <nav class="tabs" aria-label="Quick menu">${TABS[role()].map(v=>`<button class="${UI.view===v?'on':''}" data-a="go" data-v="${v}"><svg viewBox="0 0 24 24"><path d="${IC[v]}"/></svg>${SHORT[v]}${v==='leaves'&&pend?`<span class="cnt">${pend}</span>`:''}</button>`).join('')}<button class="${TABS[role()].includes(UI.view)?'':'on'}" data-a="more"><svg viewBox="0 0 24 24"><path d="M4 6h16M4 12h16M4 18h16"/></svg>More</button></nav></div>`;
   root.dataset.v=UI.view;if(same&&$('main'))$('main').scrollTop=y}
-const ciBanner=()=>{if(!ME||myRec()||isOff(ME,TK)||status(ME).k==='leave')return '';if(role()==='admin'&&!Object.keys(S.gen.att).some(k=>k.startsWith(ME+'|')))return '';
+const ciBanner=()=>{if(!ME)return '';const e=me(),fn=esc(e.name.split(' ')[0]),r=myRec(),off=isOff(ME,TK),lv=status(ME).k==='leave',co=!e.salary&&role()==='admin';
+  const sw=`<button class="btn s" data-a="swUser">Not ${fn}? Switch user</button>`,who=`Signed in as <b>${esc(e.name)}</b> <span class="eid">${esc(e.id)}</span> · ${esc(roleName(e))}`;
+  if(r)return `<div class="whobar"><div>${who} · ${r.out==null?'checked in '+tm(r.segs&&r.segs[0]?r.segs[0].s:0):'checked out for today'}</div>${sw}</div>`;
+  if(off||lv)return `<div class="whobar"><div>${who} · ${lv?'on leave today':'weekly off today'}</div>${sw}</div>`;
+  if(co)return `<div class="whobar"><div>${who}. This is the company account: anyone working on it is <b>not</b> marked present. Staff should use their own ID.</div>${sw}</div>`;
+  return `<div class="cibar"><div><b>${who}.</b><br>${fn} is not checked in. Check-in, working time, tracker and calls on this computer are recorded for <b>${esc(e.name)}</b>.</div><div class="acts"><button class="btn p" data-a="in">Check in as ${fn}</button>${sw}</div></div>`};
+const ciBanner0=()=>{if(!ME||myRec()||isOff(ME,TK)||status(ME).k==='leave')return '';
   return `<div class="cibar"><div><b>You are not checked in.</b> Your working time, tracker and calls are not being recorded.</div><button class="btn p" data-a="in">Check in now</button></div>`};
 const AK={not_in:['Not checked in','c-bad'],away:['App closed','c-bad'],idle:['Idle','c-idle'],break:['Long break','c-break'],calls:['Calls behind','c-break'],tracker:['No tracker','c-none'],auto_out:['No check-out','c-none']};
 function fetchAlerts(){if(fetching.al||(UI.alAt&&Date.now()-UI.alAt<30000))return;fetching.al=1;api('hrms_alerts',T({})).then(r=>{UI.alerts=r;UI.alAt=Date.now();delete fetching.al;if(ME&&UI.view==='dash'&&!editing())render()}).catch(()=>{delete fetching.al})}
@@ -1337,6 +1349,7 @@ function loginView(){const acc=Object.keys(SAMPLE);
   <div><h1>FCS - SEVA: Chefpy’s HR portal for the whole team, working from home</h1><p>Check-ins, live work status, calls and targets, tasks, leave approvals, payroll with payslips and salary payouts through Razorpay, all connected.</p></div></section>
   <section class="lf"><div><h2 style="font-size:24px">Sign in</h2><p class="note" style="margin:0">Sign in with your employee ID. Everything is saved online, so HR and managers see your check-ins, calls and leave live.</p></div>
   <div class="acc">${acc.map(id=>`<button type="button" class="${UI.acc===id?'on':''}" data-a="acc" data-v="${id}"><b>${SAMPLE[id][0]}</b><small>${esc(SAMPLE[id][1])} · ${id}</small></button>`).join('')}</div>
+  ${(()=>{const L=store.get(KEY+'-recent')||[];return L.length?`<div class="lrec"><small>${UI.switching?'Switch user · ':''}Signed in on this computer before. Tap your name, then type your password:</small><div>${L.map(x=>`<span><button type="button" data-a="lrec" data-v="${esc(x.id)}"><b>${esc(x.name)}</b><small>${esc(x.id)}</small></button><button type="button" class="x" data-a="lrecX" data-v="${esc(x.id)}" title="Remove from this list" aria-label="Remove ${esc(x.name)}">×</button></span>`).join('')}</div></div>`:''})()}
   <form id="fLogin" class="grid" style="gap:12px"><label>Employee ID<input name="uid" id="lid" value="${esc(a.id)}" autocomplete="username" required></label><label>Password<input name="pw" id="lpw" type="password" value="${esc(a.pw)}" autocomplete="current-password" required></label><div class="err" id="lerr">${esc(UI.lmsg||'')}</div><button class="btn p">Sign in</button></form>
   <p class="note">Forgot your password? Ask HR or Admin to set a new one.</p></section></div>`}
 
@@ -1389,10 +1402,15 @@ const A={
  close,
  dept:v=>{UI.dept=v;render()},
  poff:v=>{UI.payOff=Number(v);render()},
- in:()=>{try{if('Notification' in window&&Notification.permission==='default')Notification.requestPermission()}catch(e){}return run('hrms_checkin',T({}),()=>'Checked in at '+tm(nowMin())+(nowMin()>LATE?' (late mark)':''))},
+ in:()=>{try{if('Notification' in window&&Notification.permission==='default')Notification.requestPermission()}catch(e){}return run('hrms_checkin',T({}),()=>'Checked in as '+me().name+' at '+tm(nowMin())+(nowMin()>LATE?' (late mark)':''))},
  brk:()=>run('hrms_state',T({p_kind:'break',p_at:null}),'Break started'),
  resume:()=>run('hrms_state',T({p_kind:'work',p_at:null}),'Back to work'),
  out:()=>open('Check out for today?',`<p>Your active time today is <b>${hm(tsum(S.gen.today[ME]).work)}</b>${tsum(S.gen.today[ME]).work<SHIFT?', which is less than the 8h shift':''}.</p><div class="acts"><button class="btn no" data-a="outOk">Check out</button><button class="btn" data-a="close">Keep working</button></div>`),
+ swUser:()=>{const r=myRec(),e=me();if(r&&r.out==null)open('Switch user',`<p><b>${esc(e.name)}</b> is checked in on this computer. Switching keeps ${esc(e.name.split(' ')[0])} checked in (their day stays open).</p><p class="note">If ${esc(e.name.split(' ')[0])} is leaving for the day, check out first.</p><div class="acts"><button class="btn p" data-a="swGo">Switch, keep ${esc(e.name.split(' ')[0])} checked in</button><button class="btn" data-a="swOut">Check ${esc(e.name.split(' ')[0])} out, then switch</button><button class="btn" data-a="close">Cancel</button></div>`);else A.swGo()},
+ swGo:()=>{const t=TOKEN;if(t)api('hrms_logout',{p_token:t}).catch(()=>{});UI.switching=1;signedOut('')},
+ swOut:()=>run('hrms_checkout',T({}),'Checked out',()=>{close();setTimeout(()=>A.swGo(),0)}),
+ lrec:v=>{const i=$('#lid'),p=$('#lpw');if(i)i.value=v;if(p){p.value='';p.focus()}document.querySelectorAll('.lrec button').forEach(b=>b.classList.toggle('on',b.dataset.v===v))},
+ lrecX:v=>{store.set(KEY+'-recent',(store.get(KEY+'-recent')||[]).filter(x=>x.id!==v));render()},
  outOk:()=>run('hrms_checkout',T({}),'Checked out. See you tomorrow.',close),
  tst:v=>{const [id,st]=v.split('|');run('hrms_task_status',T({p_id:Number(id),p_st:st}),st==='done'?'Task marked done':'Task updated')},
  task:v=>{const t=S.tasks.find(x=>String(x.id)===v)||{title:'',desc:'',to:'',due:addDays(TK,1),pri:'Medium'};const r=role();const list=(r==='admin'||r==='hr')?S.emps:S.emps.filter(e=>e.mgr===ME||e.id===ME);
@@ -1616,7 +1634,7 @@ document.addEventListener('change',e=>{if(e.target.dataset&&e.target.dataset.up)
 
 const F={
  fLogin:async d=>{const id=String(d.get("uid")).trim().toUpperCase(),pw=String(d.get('pw'));const b=$('#fLogin button'),er=$('#lerr');b.disabled=true;b.textContent='Signing in…';er.textContent='';
-  try{const r=await api('hrms_login',{p_id:id,p_pw:pw});TOKEN=r.token;store.set(TOKEN_KEY,TOKEN);await load();UI.lmsg='';UI.view=['sales','ops'].includes(r.role)?'me':'dash';try{history.replaceState(null,'','#'+UI.view)}catch(e){}render();toast('Signed in as '+r.name)}
+  try{const r=await api('hrms_login',{p_id:id,p_pw:pw});TOKEN=r.token;store.set(TOKEN_KEY,TOKEN);try{store.set(KEY+'-recent',[{id:r.id||id,name:r.name}].concat((store.get(KEY+'-recent')||[]).filter(x=>x.id!==(r.id||id))).slice(0,8))}catch(e){}UI.switching=0;await load();UI.lmsg='';UI.view=['sales','ops'].includes(r.role)?'me':'dash';try{history.replaceState(null,'','#'+UI.view)}catch(e){}render();toast('Signed in as '+r.name)}
   catch(e){b.disabled=false;b.textContent='Sign in';er.textContent=e.message}},
  fLeave:d=>{const h=d.get('day')==='full'?null:d.get('day'),from=d.get('from'),to=h?from:(d.get('to')||from);if(to<from){toast('End date is before start date');return}
   if(h&&isOff(ME,from)){toast(fdate(from)+' is your weekly off');return}
