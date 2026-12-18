@@ -335,6 +335,9 @@ i.ac{display:inline-block;font-style:normal;font-size:9px;font-weight:800;line-h
 .lrec span button:first-child{display:grid;text-align:left;gap:1px;background:var(--panel);border:1px solid var(--line);border-radius:10px 0 0 10px;padding:7px 12px;cursor:pointer;font:inherit;color:inherit}
 .lrec span button:first-child small{font-size:11px}.lrec span button.on{border-color:var(--chili);box-shadow:0 0 0 2px rgb(234 88 12/.25)}
 .lrec .x{border:1px solid var(--line);border-left:0;border-radius:0 10px 10px 0;background:var(--panel);padding:0 9px;cursor:pointer;color:var(--mute);font-size:16px}
+.dfdate{display:flex;gap:16px;flex-wrap:wrap;align-items:flex-end}.dfdate label{max-width:220px}.dfchips{display:flex;gap:6px;flex-wrap:wrap;margin-top:4px}.dfchips .btn.on{border-color:var(--chili);background:rgb(234 88 12/.1)}
+.dfhd{margin-bottom:6px}.dft td{vertical-align:middle;padding:6px 8px}.dft tr.dim{opacity:.55}.dft .ac{display:inline-grid;place-items:center;width:20px;height:20px;border-radius:5px;font-size:11px;font-weight:800;background:#fee2e2;color:#b91c1c;margin-right:4px}
+td.rc[data-a=cellFix]:hover,td.wc[data-a=cellFix]:hover{outline:2px solid var(--chili);outline-offset:-2px}
 </style>
 <script>new MutationObserver(()=>{for(const c of document.querySelectorAll('.stack td:not([data-l])')){let i=0,p=c;while(p=p.previousElementSibling)i+=p.colSpan;const t=c.closest('table');c.dataset.l=(t.tHead&&t.tHead.rows[0].cells[i])?t.tHead.rows[0].cells[i].textContent:''}}).observe(document,{childList:true,subtree:true})</script>
 </head>
@@ -1154,6 +1157,7 @@ const lvOn=(id,k)=>onLeave(id,k);
 const dayState=(e,k)=>{const pre=e.joined&&k<e.joined;if(pre)return 'na';if(isOff(e.id,k)){const f=ROS.fa[e.id+'|'+k];return f&&f.kind==='worked_off'?'wo':'off'}if(lvOn(e.id,k))return 'lv';const h=halfOn(e.id,k);if(h)return h.toLowerCase();return 'wk'};
 const stWord={na:'Before joining',off:'Weekly off',lv:'On leave (full day)',wk:'Work day',wo:'Worked on weekly off (corrected)',h1:'First-half leave (H1)',h2:'Second-half leave (H2)'};
 /* past working days also show what happened: P present, A absent */
+const pastAttr=(e,k,s)=>k<TK&&s!=='na'&&canFixE(e.id)&&!(e.exit&&k>e.exit)?` data-a="cellFix" data-v="${e.id}|${k}" role="button" tabindex="0" style="cursor:pointer"`:'';
 const attCode=(e,k,s)=>{if(!(s==='wk'||s==='h1'||s==='h2'))return '';if(k===TK){const t=attFor(e.id,k);return t.st==='present'?'P':t.st==='absent'?'A':''}if(k>TK)return '';const a=attFor(e.id,k);if(a.st==='pre')return '';return a.st==='present'?'P':(a.st==='absent'||a.st==='none'||a.st==='hleave')?'A':''};
 const cellTxt=(s,c)=>s==='na'?'–':s==='wo'?'WO':s==='off'?'O':s==='lv'?'L':s==='h1'?'H1':s==='h2'?'H2':'W';
 const ovOn=(id,k)=>OVA[id+'|'+k]||null;
@@ -1178,9 +1182,9 @@ const reqMis=x=>{if(!x||x.kind==='swap'||x.kind==='oneday'||!x.off||!x.off.lengt
   return out.join('; ')};
 const chgOn=(id,k)=>rosRows(id).some(r=>r.from===k&&r.src!=='initial');
 function rosCell(e,k){const s=dayState(e,k),chg=chgOn(e.id,k);
-  return `<td class="rc ${s}${k===TK?' td':''}${chg?' chg':''}${ovCls(e.id,k)}"${ovAttr(e,k,s)} title="${esc(e.name)} (${e.id}) · ${fdate(k)} · ${stWord[s]}${ovTip(e.id,k)}${attCode(e,k,s)?' · '+(attCode(e,k,s)==='P'?'Present':'Absent'):''}${chg?' · roster changes from this day':''}">${s==='off'?'O':s==='lv'?'L':s==='h1'?'H1':s==='h2'?'H2':s==='wo'?'WO':''}${attCode(e,k,s)?`<i class="ac ${attCode(e,k,s)}">${attCode(e,k,s)}</i>`:''}</td>`}
+  return `<td class="rc ${s}${k===TK?' td':''}${chg?' chg':''}${ovCls(e.id,k)}"${ovAttr(e,k,s)}${pastAttr(e,k,s)} title="${esc(e.name)} (${e.id}) · ${fdate(k)} · ${stWord[s]}${ovTip(e.id,k)}${attCode(e,k,s)?' · '+(attCode(e,k,s)==='P'?'Present':'Absent'):''}${chg?' · roster changes from this day':''}">${s==='off'?'O':s==='lv'?'L':s==='h1'?'H1':s==='h2'?'H2':s==='wo'?'WO':''}${attCode(e,k,s)?`<i class="ac ${attCode(e,k,s)}">${attCode(e,k,s)}</i>`:''}</td>`}
 function wkCell(e,k){const s=dayState(e,k),chg=chgOn(e.id,k);
-  return `<td class="wc${k===TK?' td':''}"${ovAttr(e,k,s)} title="${esc(e.name)} (${e.id}) · ${fdate(k)} · ${stWord[s]}${ovTip(e.id,k)}${chg?' · roster changes from this day':''}"><span class="bd ${s}${chg?' chg':''}${ovCls(e.id,k)}">${cellTxt(s)}</span>${attCode(e,k,s)?`<i class="ac ${attCode(e,k,s)}" title="${attCode(e,k,s)==='P'?'Present':'Absent'}">${attCode(e,k,s)}</i>`:''}</td>`}
+  return `<td class="wc${k===TK?' td':''}"${ovAttr(e,k,s)}${pastAttr(e,k,s)} title="${esc(e.name)} (${e.id}) · ${fdate(k)} · ${stWord[s]}${ovTip(e.id,k)}${chg?' · roster changes from this day':''}"><span class="bd ${s}${chg?' chg':''}${ovCls(e.id,k)}">${cellTxt(s)}</span>${attCode(e,k,s)?`<i class="ac ${attCode(e,k,s)}" title="${attCode(e,k,s)==='P'?'Present':'Absent'}">${attCode(e,k,s)}</i>`:''}</td>`}
 const PAL=[['#fde6cf','#8a4b12'],['#ece4fb','#4c2a8a'],['#d9f2e3','#1d6b3c'],['#dbeafe','#1e4e8c'],['#fde2ec','#8f1d4b'],['#fef3c7','#7a5a06']];
 function myCal(ym,id){id=id||ME;const [y,m]=ym.split('-').map(Number),last=new Date(y,m,0).getDate(),e=emp(id);const first=ym+'-01',lead=(dowOf(first)+6)%7;
   let h='<div class="mcal">'+['Mon','Tue','Wed','Thu','Fri','Sat','Sun'].map(d=>`<b>${d}</b>`).join('')+'<i></i>'.repeat(lead);
@@ -1218,8 +1222,8 @@ V.roster=()=>{const r=role(),boss=r==='admin'||r==='hr',team=boss||r==='manager'
     <tbody>${ppl.map(e=>{const act=days.filter(k=>!(e.joined&&k<e.joined)),off=act.filter(k=>isOff(e.id,k)).length;
       return `<tr><td class="nm">${boss?`<button class="pbtn" data-a="rosChange" data-v="${e.id}">`:''}<b>${esc(e.name)}</b><small>${esc(daysShort(offAt(e.id,days[0])))}${daysShort(offAt(e.id,days[days.length-1]))!==daysShort(offAt(e.id,days[0]))?' → '+esc(daysShort(offAt(e.id,days[days.length-1]))):''}</small>${boss?'</button>':''}</td>${days.map(k=>rosCell(e,k)).join('')}<td class="cnt">${act.length-off}</td><td class="cnt">${off}</td></tr>`}).join('')||'<tr><td class="nm">No one found</td></tr>'}</tbody></table></div>`}
   const cal=`<div class="card" style="margin-bottom:16px"><div class="top" style="flex-wrap:wrap;gap:10px"><h2>Team Roster – ${mode==='week'?'Weekly':'Monthly'} View</h2><div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">${tog}${search}</div></div>
-    <div class="rbar">${navb}${legend}</div>${grid}
-    <p class="note" style="margin:10px 0 0">${boss?'Click an employee to change their roster. ':''}Attendance and salary follow this roster: a weekly off is never counted as absent or as leave, and a change applies only from its effective date.</p></div>`;
+    <div class="rbar">${navb}${isAdm()?'<button class="btn s" data-a="dayFix">Correct a whole day</button>':''}${legend}</div>${grid}
+    <p class="note" style="margin:10px 0 0">${boss?'Click an employee to change their roster. ':''}${canFix()?'Tap a past day to correct that person’s attendance. ':''}Attendance and salary follow this roster: a weekly off is never counted as absent or as leave, and a change applies only from its effective date.</p></div>`;
   const pend=ROS.req.filter(x=>x.st==='pending'||x.st==='clarify');
   const reqCard=boss&&pend.length?`<div class="card" style="margin-bottom:16px;border-color:var(--chili)"><h2>Change requests waiting (${pend.length})</h2><div class="scroll"><table class="stack"><thead><tr><th>Employee</th><th>Asks for</th><th>From</th><th>Reason and replies</th><th></th></tr></thead><tbody>${pend.map(x=>`<tr><td>${emp(x.emp)?person(emp(x.emp),'Now: '+daysShort(offOf(x.emp))):esc(x.emp)}</td><td><b>${reqWhat(x)}</b>${reqWarn(x)}</td><td>${fdate(x.from)}${x.until?' to '+fdate(x.until):''}</td><td>${esc(x.reason)}${thr(x)}</td><td style="white-space:nowrap">${x.emp===ME&&r!=='admin'?'<small>Another Admin/HR approves</small>':`${x.st==='clarify'?'<span class="chip c-break" style="margin-right:4px">Waiting for reply</span>':''}<button class="btn s p" data-a="rosOk" data-v="${x.id}">Approve</button> <button class="btn s" data-a="rosNo" data-v="${x.id}">Reject</button>${x.st==='pending'?` <button class="btn s" data-a="rosAsk" data-v="${x.id}">Ask for clarification</button>`:''}`}</td></tr>`).join('')}</tbody></table></div></div>`:'';
   const hf=UI.rosH||'',hrows=ROS.rows.filter(x=>(!hf||x.emp===hf)&&emp(x.emp)).sort((a,b)=>a.src==='initial'&&b.src!=='initial'?1:b.src==='initial'&&a.src!=='initial'?-1:a.at<b.at?1:a.at>b.at?-1:b.id-a.id);
@@ -1287,6 +1291,22 @@ const fxCompTxt={none:'No compensation',comp_off:'Comp off',overtime:'Overtime p
 let FX={emp:null,ym:null,ctx:null,sel:new Set()};
 const istHM=iso=>{if(!iso)return '';const d=new Date(new Date(iso).getTime()+330*60000);return pad(d.getUTCHours())+':'+pad(d.getUTCMinutes())};
 const recTimes=d=>d.in?`${tm(tmin(istHM(d.in)))}–${d.out?tm(tmin(istHM(d.out))):'?'}${d.auto_out?' (auto)':''}`:'No check-in';
+function dayFixList(k){return S.emps.filter(e=>e.active!==false&&!(e.joined&&k<e.joined)&&!(e.exit&&k>e.exit)).slice().sort((a,b)=>a.name.localeCompare(b.name)).map(e=>{const s=dayState(e,k),c=attCode(e,k,s),fx=ROS.fa[e.id+'|'+k];
+  const why=s==='off'||s==='wo'?'Weekly off':s==='lv'?'On leave':fx?'Already corrected ('+(fxKinds[fx.kind]||fx.kind)+')':c==='P'?'Present':'';return {e,s,c,why,can:!why}})}
+function dayFixBad(){const out=[];for(let i=1;i<=45;i++){const k=addDays(TK,-i);if(S.golive&&k<S.golive)break;const L=dayFixList(k).filter(x=>x.s==='wk'||x.s==='h1'||x.s==='h2');const ab=L.filter(x=>x.can&&x.c==='A').length;if(L.length>=3&&ab/L.length>=0.6)out.push([k,ab,L.length])}return out.sort((x,y)=>y[1]/y[2]-x[1]/x[2]||(x[0]<y[0]?1:-1)).slice(0,4)}
+function dayFixDraw(){const f=$('#fDayFix');if(!f)return;const k=f.querySelector('[name=fdk]').value,box=$('#dfList');if(!k||k>=TK){box.innerHTML='<p class="note">Choose a date that has passed.</p>';return}
+  const L=dayFixList(k),n=L.filter(x=>x.can).length;f.querySelector('[name=reason]').placeholder='e.g. System downtime: the app was not working on '+fdy(k);
+  box.innerHTML=`<div class="dfhd"><b>${DOWL[dowOf(k)]} ${fdy(k)}</b> · ${n} to correct${L.length-n?` · ${L.length-n} need no change`:''}${n?' <button type="button" class="linkbtn" data-a="dfAll">Select all</button> · <button type="button" class="linkbtn" data-a="dfNone">Clear</button>':''}</div>
+  <div class="scroll" style="max-height:38vh;overflow:auto"><table class="slip dft"><tbody>${L.map(x=>`<tr class="${x.can?'':'dim'}"><td style="width:34px">${x.can?`<input type="checkbox" name="emp" value="${x.e.id}" checked aria-label="${esc(x.e.name)}">`:''}</td><td>${person(x.e,x.e.title||'')}</td><td>${x.can?`<span class="ac A">${x.c||'A'}</span> ${x.s==='wk'?'Work day, no check-in':x.s.toUpperCase()+' day, no check-in'}`:`<small>${esc(x.why)} – no change</small>`}</td></tr>`).join('')}</tbody></table></div>`}
+function dayFixOpen(k){const bad=dayFixBad();k=k||(bad[0]||[addDays(TK,-1)])[0];
+  open('Correct a whole day',`<form id="fDayFix" class="form"><p class="note w" style="margin:0">For a day when everyone worked but check-ins were not recorded, for example system downtime. Each selected person gets a <b>Present</b> correction for that date, saved with your name and the reason. It can be undone per person in <b>Correct past dates</b>.</p>
+   <div class="w dfdate"><label><span>Date <i class="req">*</i></span><input type="date" name="fdk" value="${k}" max="${addDays(TK,-1)}" required></label>${bad.length?`<div><small>Days when most staff show absent:</small><div class="dfchips">${bad.map(([d,a,t])=>`<button type="button" class="btn s${d===k?' on':''}" data-a="dfPick" data-v="${d}">${DOWL[dowOf(d)].slice(0,3)} ${fdy(d)} · ${a}/${t} absent</button>`).join('')}</div></div>`:''}</div>
+   <div class="w" id="dfList"></div>
+   <div class="w"><div class="flbl">Mark the selected people as</div><div class="fxtype"><label class="tcard on"><input type="radio" name="kind" value="present" checked><b>Present (full day)</b><small>Worked the whole day</small></label><label class="tcard"><input type="radio" name="kind" value="half"><b>Half day</b><small>Worked half the day</small></label></div></div>
+   <div class="w two"><label><span>Start <small>(optional)</small></span><input type="time" name="in"></label><label><span>End <small>(optional)</small></span><input type="time" name="out"></label></div>
+   <label class="w"><span>Reason <i class="req">*</i></span><textarea name="reason" rows="2" maxlength="300" required></textarea></label>
+   <div class="w acts"><button type="button" class="btn" data-a="close">Cancel</button><button class="btn p">Save for selected staff</button></div></form>`);$('#modal').classList.add('wide');dayFixDraw()}
+document.addEventListener('change',e=>{if(e.target.name==='fdk'&&e.target.closest('#fDayFix'))dayFixDraw();if(e.target.name==='kind'&&e.target.closest('#fDayFix'))e.target.closest('#fDayFix').querySelectorAll('.tcard').forEach(l=>l.classList.toggle('on',l.querySelector('input').checked))});
 function fxOpen(id){const ls=S.emps.slice().sort((a,b)=>a.name.localeCompare(b.name));FX={emp:id||null,ym:addDays(TK,-1).slice(0,7),ctx:null,sel:new Set()};
   open('Past-date correction',`<form id="fFix" class="form fixf"><div class="w fx-top"><label><span>Employee <i class="req">*</i></span><select name="emp" data-fxemp><option value="">Choose…</option>${ls.map(e=>`<option value="${e.id}"${e.id===id?' selected':''}>${esc(e.name)} (${e.id})</option>`).join('')}</select></label>
    <div class="rnav"><button type="button" class="btn s" data-a="fxMv" data-v="-1" aria-label="Previous month">‹</button><h3 id="fxM"></h3><button type="button" class="btn s" data-a="fxMv" data-v="1" aria-label="Next month">›</button></div></div>
@@ -1429,6 +1449,14 @@ const A={
      open('Assign / change roster',`<p class="note" style="margin:0 0 10px">Choose an employee.</p><div class="pickemp">${ls.map(e=>`<button class="pbtn" data-a="rosChange" data-v="${e.id}">${person(e,'Weekly off: '+recShort(sinceOf(e.id)))}</button>`).join('')}</div>`);return}
    rosForm(v,false)},
  fxOpen:v=>fxOpen(v),
+ cellFix:v=>{const [id,k]=String(v).split('|'),e=emp(id);if(!e||!k)return;if(!canFixE(id)){toast('Admin corrects your own attendance');return}
+   if(!isAdm()){UI.attDate=k;A.dayEdit(id);return}
+   const s=dayState(e,k),kind=s==='off'?'worked_off':attCode(e,k,s)==='P'?'absent':'present';fxOpen(id);FX.ym=k.slice(0,7);FX.sel=new Set([k]);
+   const r=$('#fFix [name=kind][value='+kind+']');if(r)r.checked=true;fxLoad()},
+ dayFix:()=>dayFixOpen(),
+ dfPick:v=>{const f=$('#fDayFix');if(!f)return;f.querySelector('[name=fdk]').value=v;f.querySelectorAll('[data-a=dfPick]').forEach(b=>b.classList.toggle('on',b.dataset.v===v));dayFixDraw()},
+ dfAll:()=>document.querySelectorAll('#fDayFix [name=emp]').forEach(x=>x.checked=true),
+ dfNone:()=>document.querySelectorAll('#fDayFix [name=emp]').forEach(x=>x.checked=false),
  ovPick:v=>{const e=emp(v);if(!e)return;open('Edit individual date',`<form id="fOvPick" class="form" data-emp="${e.id}"><div class="w">${person(e,e.title)}</div><label class="w">Date (today or later)<input type="date" name="day" required min="${TK}"${e.exit?` max="${e.exit}"`:''}></label><p class="note w" style="margin:0">For a date that has already passed, use <b>Correct past dates</b> instead.</p><div class="w acts"><button type="button" class="btn" data-a="close">Cancel</button><button class="btn p">Continue</button></div></form>`)},
  ovDay:v=>{const [id,k]=String(v).split('|'),e=emp(id);if(!e||!k)return;if(k<TK){toast(fdate(k)+' has passed. Use Correct past dates.');return}
    const o=ovOn(id,k),base=isOffBase(id,k),reg=offAt(id,k),L=lvList(id,k).filter(l=>!o||l.id!==o.leave_id),hist=OVR.filter(x=>x.emp===id&&x.day===k);
@@ -1652,6 +1680,15 @@ const F={
  fRosHist:(d,f)=>{const id=f.dataset.id,x=rosNew(f);if(x.err){toast(x.err);return}const reason=String(d.get('note')||'').trim();if(!reason){toast('Please enter the reason');return}
    if(!d.get('from')||d.get('from')>=TK){toast('Choose a past start date');return}if(d.get('until')&&d.get('until')<d.get('from')){toast('The Until date is before the start date');return}
    run('hrms_correct_roster',T({p_emp:id,p_from:d.get('from'),p_days:x.weeks?null:x.off,p_weeks:x.weeks||null,p_until:d.get('until')||null,p_reason:reason}),()=>{UI.rosE=id;UI.rosH=id;return 'Past roster corrected for '+emp(id).name},close)},
+ fDayFix:async(d,f)=>{const k=d.get('fdk'),ids=d.getAll('emp'),reason=String(d.get('reason')||'').trim(),kind=d.get('kind')||'present';
+   if(!k||k>=TK){toast('Choose a date that has passed');return}if(!ids.length){toast('Select at least one person');return}if(!reason){toast('Please enter the reason');return}
+   if((d.get('in')&&!d.get('out'))||(!d.get('in')&&d.get('out'))){toast('Give both the start and end time, or neither');return}if(BUSY)return;
+   BUSY=true;document.body.classList.add('busy');const okN=[],bad=[];
+   try{for(const id of ids){try{await api('hrms_save_fix',T({p_emp:id,p_days:[k],p_kind:kind,p_portion:1,p_comp:'none',p_in:d.get('in')||null,p_out:d.get('out')||null,p_reason:reason}));okN.push(id)}catch(err){bad.push([id,err.message])}}}
+   finally{BUSY=false;document.body.classList.remove('busy')}
+   try{await load()}catch(x){}
+   if(!bad.length){close();render();toast((kind==='half'?'Half day':'Present')+' saved for '+okN.length+' '+(okN.length>1?'people':'person')+' on '+fdy(k));return}
+   render();open('Correct a whole day',`<p>${okN.length?`Saved for <b>${okN.length}</b> ${okN.length>1?'people':'person'} on ${fdy(k)}. `:''}Not saved for:</p><ul>${bad.map(([id,m])=>`<li><b>${esc(emp(id)?emp(id).name:id)}</b>: ${esc(m)}</li>`).join('')}</ul><div class="acts"><button class="btn" data-a="close">Close</button></div>`)},
  fFix:(d,f)=>{if(!FX.emp){toast('Choose an employee');return}const v=fxCheck();if(!v.days.length){toast('Select at least one past date');return}
    if(v.bad.length){toast(v.bad.length+' selected date'+(v.bad.length>1?'s do':' does')+' not fit this correction. Remove '+(v.bad.length>1?'them':'it')+' first.');return}
    const reason=String(d.get('reason')||'').trim();if(!reason){toast('Please enter the reason');return}
